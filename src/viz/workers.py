@@ -4,8 +4,10 @@ from pathlib import Path
 import traceback
 
 import mne
+import numpy as np
 from PySide6.QtCore import QThread, Signal
 
+from src.analysis.state_comparison import compare_ec_eo_states
 from src.io.loader import load_eeg_file, load_roi_npy
 from src.preprocessing.pipeline import preprocess_eeg
 from src.preprocessing.signal_utils import extract_eeg_preview
@@ -14,8 +16,6 @@ from src.viz.config import EXPECTED_ROI_COUNT
 
 
 class _BaseWorker(QThread):
-    """Базовый фоновый поток с единым набором сигналов прогресса, результата и ошибки."""
-
     progress = Signal(str)
     finished_ok = Signal(object)
     error = Signal(str)
@@ -36,23 +36,14 @@ class _BaseWorker(QThread):
 
 
 class LoadEEGWorker(_BaseWorker):
-    """Фоновая загрузка ЭЭГ-файла и извлечение каналов для 2D-графика."""
-
-    def __init__(
-        self,
-        file_path: str | Path,
-        max_preview_channels: int = 10,
-        parent=None,
-    ) -> None:
+    def __init__(self, file_path: str | Path, max_preview_channels: int = 10, parent=None) -> None:
         super().__init__(parent)
         self.file_path = Path(file_path)
         self.max_preview_channels = max_preview_channels
 
     def _run_task(self) -> dict:
-        self.progress.emit(f"Загрузка ЭЭГ: {self.file_path.name}...")
+        self.progress.emit(f"EEG: {self.file_path.name}...")
         eeg_data = load_eeg_file(self.file_path)
-
-        self.progress.emit("Подготовка каналов для 2D-графика...")
         signals, ch_names, times = extract_eeg_preview(
             eeg_data, max_channels=self.max_preview_channels
         )
@@ -67,35 +58,23 @@ class LoadEEGWorker(_BaseWorker):
             "times": times,
             "sfreq": float(eeg_data.info["sfreq"]),
             "duration_sec": duration_sec,
-            "data_type": "Continuous (Raw)" if is_raw else f"Epochs ({len(eeg_data)} шт.)",
+            "data_type": "Raw" if is_raw else f"Epochs ({len(eeg_data)})",
         }
 
 
 class LoadROIWorker(_BaseWorker):
-    """Фоновая загрузка матрицы корковых источников ROI (.npy)."""
-
-    def __init__(
-        self,
-        file_path: str | Path,
-        expected_rois: int = EXPECTED_ROI_COUNT,
-        parent=None,
-    ) -> None:
+    def __init__(self, file_path: str | Path, expected_rois: int = EXPECTED_ROI_COUNT, parent=None) -> None:
         super().__init__(parent)
         self.file_path = Path(file_path)
         self.expected_rois = expected_rois
 
     def _run_task(self) -> dict:
-        self.progress.emit(f"Загрузка карты активности: {self.file_path.name}...")
+        self.progress.emit(f"ROI: {self.file_path.name}...")
         roi_data = load_roi_npy(self.file_path, expected_rois=self.expected_rois)
-        return {
-            "path": self.file_path,
-            "roi_data": roi_data,
-        }
+        return {"path": self.file_path, "roi_data": roi_data}
 
 
 class PreprocessWorker(_BaseWorker):
-    """Фоновая предобработка ЭЭГ: фильтры, CAR и опционально ICA + ICLabel."""
-
     def __init__(
         self,
         eeg_data: mne.io.BaseRaw | mne.BaseEpochs,
@@ -119,9 +98,6 @@ class PreprocessWorker(_BaseWorker):
         self.max_preview_channels = max_preview_channels
 
     def _run_task(self) -> dict:
-        mode_desc = "фильтры + CAR + ICA/ICLabel" if self.use_ica else "быстрая фильтрация"
-        self.progress.emit(f"Предобработка ЭЭГ ({mode_desc})...")
-
         clean_data, report = preprocess_eeg(
             self.eeg_data,
             l_freq=self.l_freq,
@@ -131,12 +107,9 @@ class PreprocessWorker(_BaseWorker):
             use_ica=self.use_ica,
             artifact_threshold=self.artifact_threshold,
         )
-
-        self.progress.emit("Обновление каналов для отображения...")
         signals, ch_names, times = extract_eeg_preview(
             clean_data, max_channels=self.max_preview_channels
         )
-
         return {
             "eeg_data": clean_data,
             "report": report,
@@ -147,8 +120,6 @@ class PreprocessWorker(_BaseWorker):
 
 
 class SloretaWorker(_BaseWorker):
-    """Фоновая реконструкция корковых источников sLORETA (68 зон fsaverage)."""
-
     def __init__(
         self,
         eeg_data: mne.io.BaseRaw | mne.BaseEpochs,
@@ -166,15 +137,50 @@ class SloretaWorker(_BaseWorker):
         self.subjects_dir = subjects_dir
 
     def _run_task(self) -> dict:
-        self.progress.emit(
-            f"Расчёт sLORETA (SNR={self.snr:.1f}, {self.target_sfreq:.0f} Гц)... "
-            "Первый запуск может занять 20–60 сек."
-        )
-        result = compute_sloreta_rois(
+        self.progress.emit(f"sLORETA (SNR={self.snr:.1f}, {self.target_sfreq:.0f} Hz)...")
+        return compute_sloreta_rois(
             self.eeg_data,
             subjects_dir=self.subjects_dir,
             snr=self.snr,
             target_sfreq=self.target_sfreq,
             chunk_sec=self.chunk_sec,
         )
-        return result
+
+
+class StateComparisonWorker(_BaseWorker):
+    def __init__(
+        self,
+        roi_data: np.ndarray,
+        sfreq: float,
+        roi_names: list[str],
+        ec_intervals: list[tuple[float, float]],
+        eo_intervals: list[tuple[float, float]],
+        fmin: float = 8.0,
+        fmax: float = 13.0,
+        band_label: str = "Альфа (8–13 Гц)",
+        lang: str = "ru",
+        parent=None,
+    ) -> None:
+        super().__init__(parent)
+        self.roi_data = roi_data
+        self.sfreq = sfreq
+        self.roi_names = roi_names
+        self.ec_intervals = ec_intervals
+        self.eo_intervals = eo_intervals
+        self.fmin = fmin
+        self.fmax = fmax
+        self.band_label = band_label
+        self.lang = lang
+
+    def _run_task(self) -> dict:
+        return compare_ec_eo_states(
+            roi_data=self.roi_data,
+            sfreq=self.sfreq,
+            roi_names=self.roi_names,
+            ec_intervals=self.ec_intervals,
+            eo_intervals=self.eo_intervals,
+            fmin=self.fmin,
+            fmax=self.fmax,
+            band_label=self.band_label,
+            lang=self.lang,
+        )

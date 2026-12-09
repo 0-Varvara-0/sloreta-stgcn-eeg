@@ -10,12 +10,12 @@ import pyvista as pv
 from pyvistaqt import QtInteractor
 
 from src.viz.config import DEFAULT_ELECTRODES, get_ordered_roi_names
+from src.viz.themes import LIGHT_THEME
 
-SCENE_BG_COLOR = "#0b0f17"
 CORTEX_NEUTRAL_COLOR = "#94a3b8"
 SCALP_COLOR = "#cbd5e1"
 ELECTRODE_COLOR = "#f59e0b"
-HIGHLIGHT_COLOR = "#38bdf8"
+HIGHLIGHT_COLOR = "#0284c7"
 
 
 def _get_standard_montage() -> mne.channels.DigMontage:
@@ -39,7 +39,7 @@ class BrainView3DWidget(QWidget):
         self._subjects_dir = Path(subjects_dir) if subjects_dir is not None else None
         self._roi_names: list[str] = get_ordered_roi_names()
 
-        # Геометрия поверхности коры и соответствие вершин 68 зонам
+        self._theme: dict[str, str] = LIGHT_THEME
         self._lh_verts: np.ndarray | None = None
         self._rh_verts: np.ndarray | None = None
         self._lh_mesh: pv.PolyData | None = None
@@ -48,7 +48,6 @@ class BrainView3DWidget(QWidget):
         self._rh_v2roi: np.ndarray | None = None
         self._roi_centroids: np.ndarray | None = None
 
-        # Предвыделенные буферы скаляров (обновление без реаллокаций)
         self._lh_mask: np.ndarray | None = None
         self._rh_mask: np.ndarray | None = None
         self._lh_masked_rois: np.ndarray | None = None
@@ -56,7 +55,6 @@ class BrainView3DWidget(QWidget):
         self._lh_scalars: np.ndarray | None = None
         self._rh_scalars: np.ndarray | None = None
 
-        # Актёры PyVista
         self._lh_actor = None
         self._rh_actor = None
         self._scalp_actor = None
@@ -64,7 +62,6 @@ class BrainView3DWidget(QWidget):
         self._elec_labels_actor = None
         self._highlight_actor = None
 
-        # Параметры отображения
         self._cmap: str = "inferno"
         self._threshold_ratio: float = 0.20
         self._last_values: np.ndarray = np.zeros(len(self._roi_names), dtype=np.float32)
@@ -77,7 +74,6 @@ class BrainView3DWidget(QWidget):
         self._rh_visible: bool = True
         self._selected_roi_idx: int | None = None
 
-        # Кэш координат электродов для перерисовки подписей после инициализации OpenGL
         self._last_elec_points: np.ndarray | None = None
         self._last_elec_names: list[str] = []
 
@@ -85,7 +81,7 @@ class BrainView3DWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
 
         self.plotter = QtInteractor(self)
-        self.plotter.set_background(SCENE_BG_COLOR)
+        self.plotter.set_background(self._theme["scene_bg"])
         try:
             self.plotter.ren_win.SetMultiSamples(0)
         except Exception:
@@ -99,6 +95,19 @@ class BrainView3DWidget(QWidget):
     def roi_names(self) -> list[str]:
         return list(self._roi_names)
 
+    def set_theme(self, theme: dict[str, str]) -> None:
+        self._theme = theme
+        self.plotter.set_background(theme["scene_bg"])
+        try:
+            sbar = self.plotter.scalar_bar
+            if sbar is not None:
+                sbar.GetTitleTextProperty().SetColor(*pv.Color(theme["scalar_text"]).float_rgb)
+                sbar.GetLabelTextProperty().SetColor(*pv.Color(theme["scalar_text"]).float_rgb)
+        except Exception:
+            pass
+        self._rebuild_electrode_labels()
+        self.plotter.render()
+
     def showEvent(self, event) -> None:
         super().showEvent(event)
         QTimer.singleShot(50, self._refresh_labels_after_init)
@@ -108,15 +117,10 @@ class BrainView3DWidget(QWidget):
             self._rebuild_electrode_labels()
             self.plotter.render()
 
-    # ------------------------------------------------------------------
-    # Инициализация 3D-модели fsaverage (кора, скальп, электроды)
-    # ------------------------------------------------------------------
-
     def _resolve_fsaverage_dir(self) -> Path:
         if self._subjects_dir is not None and (self._subjects_dir / "fsaverage").exists():
             return self._subjects_dir / "fsaverage"
-        fs_dir = Path(mne.datasets.fetch_fsaverage(verbose=False))
-        return fs_dir
+        return Path(mne.datasets.fetch_fsaverage(verbose=False))
 
     @staticmethod
     def _faces_to_pyvista(faces: np.ndarray) -> np.ndarray:
@@ -127,7 +131,6 @@ class BrainView3DWidget(QWidget):
         fs_dir = self._resolve_fsaverage_dir()
         subjects_root = fs_dir.parent
 
-        # 1. Загружаем поверхности коры pial (в миллиметрах)
         lh_verts, lh_faces = mne.read_surface(fs_dir / "surf" / "lh.pial")
         rh_verts, rh_faces = mne.read_surface(fs_dir / "surf" / "rh.pial")
         self._lh_verts = np.asarray(lh_verts, dtype=np.float32)
@@ -136,7 +139,6 @@ class BrainView3DWidget(QWidget):
         self._lh_mesh = pv.PolyData(self._lh_verts, self._faces_to_pyvista(lh_faces))
         self._rh_mesh = pv.PolyData(self._rh_verts, self._faces_to_pyvista(rh_faces))
 
-        # 2. Загружаем парцелляцию Desikan-Killiany (aparc) -> 68 зон
         labels = mne.read_labels_from_annot(
             "fsaverage",
             parc="aparc",
@@ -178,7 +180,7 @@ class BrainView3DWidget(QWidget):
 
         scalar_bar_args = {
             "title": "sLORETA",
-            "color": "#e2e8f0",
+            "color": self._theme["scalar_text"],
             "title_font_size": 12,
             "label_font_size": 10,
             "n_labels": 4,
@@ -213,13 +215,9 @@ class BrainView3DWidget(QWidget):
             name="cortex_rh",
         )
 
-        # 3. Полупрозрачный скальп головы
         self._load_scalp_mesh(fs_dir)
-
-        # 4. Электроды 10–20 и подписи по умолчанию
         self.update_electrodes(DEFAULT_ELECTRODES)
 
-        # 5. Правый клик по коре выбирает корковую зону
         try:
             self.plotter.enable_point_picking(
                 callback=self._on_surface_picked,
@@ -262,23 +260,14 @@ class BrainView3DWidget(QWidget):
             )
             self._scalp_actor.SetVisibility(self._scalp_visible)
 
-    # ------------------------------------------------------------------
-    # Обновление активности, электродов и подписей
-    # ------------------------------------------------------------------
-
-    def update_activity(
-        self,
-        roi_values: np.ndarray,
-        vmax: float | None = None,
-    ) -> None:
-        """Обновляет тепловую карту активности по 68 корковым зонам."""
+    def update_activity(self, roi_values: np.ndarray, vmax: float | None = None) -> None:
         if self._lh_mesh is None or self._rh_mesh is None:
             return
 
         vals = np.asarray(roi_values, dtype=np.float32).ravel()
         if vals.shape[0] != len(self._roi_names):
             raise ValueError(
-                f"Ожидалось {len(self._roi_names)} значений ROI, получено {vals.shape[0]}."
+                f"Expected {len(self._roi_names)} ROI values, got {vals.shape[0]}."
             )
 
         vals = np.nan_to_num(vals, nan=0.0, posinf=0.0, neginf=0.0)
@@ -313,7 +302,6 @@ class BrainView3DWidget(QWidget):
         ch_names: list[str],
         montage: mne.channels.DigMontage | None = None,
     ) -> None:
-        """Размещает 3D-сферы электродов и текстовые подписи каналов на поверхности скальпа."""
         std_montage = _get_standard_montage()
         std_pos = {
             k.lower(): np.asarray(v, dtype=np.float32) * 1000.0
@@ -380,7 +368,6 @@ class BrainView3DWidget(QWidget):
         ):
             return
 
-        # Выносим якоря подписей на 6 мм наружу от центра головы, чтобы скальп не перекрывал текст
         norms = np.linalg.norm(self._last_elec_points, axis=1, keepdims=True)
         norms = np.where(norms < 1e-6, 1.0, norms)
         label_pts = self._last_elec_points + (self._last_elec_points / norms) * 6.0
@@ -389,13 +376,13 @@ class BrainView3DWidget(QWidget):
             label_pts,
             self._last_elec_names,
             font_size=11,
-            text_color="#f8fafc",
+            text_color=self._theme["label_text"],
             point_color=ELECTRODE_COLOR,
             point_size=4,
             render_points_as_spheres=False,
             shape="rounded_rect",
-            shape_color="#0f172a",
-            shape_opacity=0.72,
+            shape_color=self._theme["label_box"],
+            shape_opacity=0.80,
             margin=2,
             always_visible=True,
             bold=True,
@@ -404,10 +391,6 @@ class BrainView3DWidget(QWidget):
         if self._elec_labels_actor is not None:
             self._elec_labels_actor.SetVisibility(self._elec_labels_visible)
         self.plotter.reset_camera_clipping_range()
-
-    # ------------------------------------------------------------------
-    # Управление слоями, палитрой, порогом и камерой
-    # ------------------------------------------------------------------
 
     def set_scalp_visible(self, visible: bool) -> None:
         self._scalp_visible = bool(visible)
