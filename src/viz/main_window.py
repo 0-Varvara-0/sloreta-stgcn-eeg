@@ -323,7 +323,6 @@ class BrainViewerApp(QMainWindow):
         self.states_tab.btn_clear_states.clicked.connect(self._on_clear_states_clicked)
         self.states_tab.interval_selected.connect(self.eeg_plot.focus_interval)
         self.states_tab.btn_compare_states.clicked.connect(self._on_compare_states_clicked)
-        self.states_tab.btn_toggle_tmap.toggled.connect(self._on_tmap_toggled)
 
         # Навигация по времени
         self.btn_play.clicked.connect(self._toggle_play)
@@ -451,11 +450,6 @@ class BrainViewerApp(QMainWindow):
         self._is_tmap_mode = False
 
         self.act_save_roi.setEnabled(False)
-        self.states_tab.btn_toggle_tmap.blockSignals(True)
-        self.states_tab.btn_toggle_tmap.setChecked(False)
-        self.states_tab.btn_toggle_tmap.setEnabled(False)
-        self.states_tab.btn_toggle_tmap.blockSignals(False)
-
         self.lbl_roi_status.setText(tr("roi_not_loaded", self._lang))
         self.view_tab.list_top_rois.clear()
         self.brain_view.highlight_roi(None)
@@ -512,7 +506,7 @@ class BrainViewerApp(QMainWindow):
         self.log(log_message)
 
     # ------------------------------------------------------------------
-    # Разметка ЗГ / ОГ и единая кнопка отчёта сравнения
+    # Разметка ЗГ / ОГ и сравнение состояний
     # ------------------------------------------------------------------
 
     def _populate_event_combos(self) -> None:
@@ -654,7 +648,6 @@ class BrainViewerApp(QMainWindow):
             self._lang,
         )
 
-        # Если отчёт для этих же интервалов и ритма уже рассчитан — сразу открываем окно
         if self._state_result is not None and self._state_cache_key == cache_key:
             self._open_state_report_dialog()
             return
@@ -676,13 +669,14 @@ class BrainViewerApp(QMainWindow):
 
     def _on_state_comparison_finished(self, result: dict[str, Any]) -> None:
         self._state_result = result
-        self.states_tab.btn_toggle_tmap.setEnabled(True)
 
         acc_str = f"{result['cv_accuracy']:.1f}%" if result["cv_accuracy"] is not None else "n/a"
         self.states_tab.lbl_state_summary.setText(
             f"<b>{result['band_label']}</b> — FDR < 0.05: {result['n_significant_fdr']}/68 | CV: {acc_str}"
         )
         self.log(f"EC vs EO t-test: FDR<0.05 = {result['n_significant_fdr']}/68, Acc = {acc_str}.")
+        if self._is_tmap_mode:
+            self._render_tmap_3d()
         self._open_state_report_dialog()
 
     def _open_state_report_dialog(self) -> None:
@@ -701,24 +695,21 @@ class BrainViewerApp(QMainWindow):
     def _activate_tmap_from_dialog(self) -> None:
         if self._state_result is None:
             return
-        self.states_tab.btn_toggle_tmap.setChecked(True)
-
-    def _on_tmap_toggled(self, checked: bool) -> None:
-        self._is_tmap_mode = bool(checked) and (self._state_result is not None)
-        if self._is_tmap_mode:
-            if self._play_timer.isActive():
-                self._play_timer.stop()
-                self.btn_play.setText(tr("btn_play", self._lang))
-            self._render_tmap_3d()
-        else:
-            source, _ = self._get_active_timeline()
-            if source != "none":
-                self._render_frame(self._current_frame, sync_plot=True)
+        if self._play_timer.isActive():
+            self._play_timer.stop()
+            self.btn_play.setText(tr("btn_play", self._lang))
+        if self._is_average_mode:
+            self.btn_average.blockSignals(True)
+            self.btn_average.setChecked(False)
+            self.btn_average.blockSignals(False)
+            self._is_average_mode = False
+        self._is_tmap_mode = True
+        self._render_tmap_3d()
 
     def _render_tmap_3d(self) -> None:
         if self._state_result is None:
             return
-        t_vec = self._state_result["t_map_3d"]
+        t_vec = np.array(self._state_result["t_map_3d"], dtype=np.float32, copy=True)
         vmax = float(np.percentile(t_vec, 98.0))
         if vmax <= 1e-6:
             vmax = float(np.max(t_vec)) if np.max(t_vec) > 1e-6 else 1.0
@@ -726,6 +717,7 @@ class BrainViewerApp(QMainWindow):
         self._last_displayed_vec = t_vec
         self.lbl_time.setText(tr("time_tmap", self._lang))
         self.brain_view.update_activity(t_vec, vmax=vmax)
+        self.brain_view.update()
         self._refresh_top_rois_list(t_vec)
 
     # ------------------------------------------------------------------
@@ -913,9 +905,6 @@ class BrainViewerApp(QMainWindow):
 
     def _exit_static_map_modes(self) -> None:
         if self._is_tmap_mode:
-            self.states_tab.btn_toggle_tmap.blockSignals(True)
-            self.states_tab.btn_toggle_tmap.setChecked(False)
-            self.states_tab.btn_toggle_tmap.blockSignals(False)
             self._is_tmap_mode = False
         if self._is_average_mode:
             self.btn_average.blockSignals(True)
@@ -1009,9 +998,6 @@ class BrainViewerApp(QMainWindow):
                 self._play_timer.stop()
                 self.btn_play.setText(tr("btn_play", self._lang))
             if self._is_tmap_mode:
-                self.states_tab.btn_toggle_tmap.blockSignals(True)
-                self.states_tab.btn_toggle_tmap.setChecked(False)
-                self.states_tab.btn_toggle_tmap.blockSignals(False)
                 self._is_tmap_mode = False
             self._render_average_map()
         else:

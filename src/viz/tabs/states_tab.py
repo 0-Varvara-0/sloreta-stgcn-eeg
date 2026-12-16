@@ -19,6 +19,16 @@ from PySide6.QtWidgets import (
 
 from src.viz.i18n import tr
 
+_BAND_SPECS: list[tuple[str, tuple[float, float]]] = [
+    ("band_delta", (1.0, 4.0)),
+    ("band_theta", (4.0, 8.0)),
+    ("band_alpha", (8.0, 13.0)),
+    ("band_beta1", (13.0, 17.0)),
+    ("band_beta2", (17.0, 21.0)),
+    ("band_beta3", (21.0, 25.0)),
+    ("band_beta4", (25.0, 29.0)),
+]
+
 
 class StatesTab(QWidget):
     """Вкладка разметки интервалов и статистического сравнения состояний ЗГ / ОГ."""
@@ -35,7 +45,7 @@ class StatesTab(QWidget):
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(8)
 
-        # 1. Разметка ЗГ / ОГ на 2D-графике
+        # Разметка ЗГ / ОГ на 2D-графике
         self.gb_seg = QGroupBox()
         s_lay = QVBoxLayout(self.gb_seg)
         s_lay.setSpacing(6)
@@ -82,7 +92,7 @@ class StatesTab(QWidget):
         s_lay.addWidget(self.table_intervals)
         layout.addWidget(self.gb_seg)
 
-        # 2. Единый блок статистического сравнения ЗГ и ОГ
+        # Единый блок статистического сравнения ЗГ и ОГ
         self.gb_stats = QGroupBox()
         st_lay = QVBoxLayout(self.gb_stats)
         st_lay.setSpacing(6)
@@ -90,26 +100,20 @@ class StatesTab(QWidget):
         band_form = QFormLayout()
         self.lbl_band = QLabel()
         self.combo_state_band = QComboBox()
-        self.combo_state_band.addItem("", (8.0, 13.0))
-        self.combo_state_band.addItem("", (4.0, 8.0))
-        self.combo_state_band.addItem("", (13.0, 30.0))
-        self.combo_state_band.addItem("", (1.0, 40.0))
+        for _key, bounds in _BAND_SPECS:
+            self.combo_state_band.addItem("", bounds)
+        self.combo_state_band.setCurrentIndex(2)  # Альфа (8–13 Гц) по умолчанию
         band_form.addRow(self.lbl_band, self.combo_state_band)
 
         self.btn_compare_states = QPushButton()
         self.btn_compare_states.setProperty("accent", "true")
         self.btn_compare_states.setEnabled(False)
 
-        self.btn_toggle_tmap = QPushButton()
-        self.btn_toggle_tmap.setCheckable(True)
-        self.btn_toggle_tmap.setEnabled(False)
-
         self.lbl_state_summary = QLabel()
         self.lbl_state_summary.setWordWrap(True)
 
         st_lay.addLayout(band_form)
         st_lay.addWidget(self.btn_compare_states)
-        st_lay.addWidget(self.btn_toggle_tmap)
         st_lay.addWidget(self.lbl_state_summary)
         layout.addWidget(self.gb_stats)
 
@@ -177,11 +181,8 @@ class StatesTab(QWidget):
 
         self.gb_stats.setTitle(tr("grp_stats", lang))
         self.lbl_band.setText(tr("lbl_band", lang))
-        self.combo_state_band.setItemText(0, tr("band_alpha", lang))
-        self.combo_state_band.setItemText(1, tr("band_theta", lang))
-        self.combo_state_band.setItemText(2, tr("band_beta", lang))
-        self.combo_state_band.setItemText(3, tr("band_full", lang))
+        for idx, (key, _bounds) in enumerate(_BAND_SPECS):
+            self.combo_state_band.setItemText(idx, tr(key, lang))
         self.btn_compare_states.setText(tr("btn_compare", lang))
-        self.btn_toggle_tmap.setText(tr("btn_tmap", lang))
         if not self.lbl_state_summary.text():
             self.lbl_state_summary.setText(tr("state_hint_empty", lang))

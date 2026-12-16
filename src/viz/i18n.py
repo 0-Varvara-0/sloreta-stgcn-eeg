@@ -129,7 +129,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "chk_zscore": {"ru": "Сглаживание и Z-score карты коры", "en": "Smoothing & Z-score cortex map"},
     "btn_clean": {"ru": "Применить очистку", "en": "Apply Preprocessing"},
     # Вкладка Состояния ЗГ / ОГ
-    "grp_segmentation": {"ru": "1. Разметка интервалов (ЗГ / ОГ)", "en": "1. Interval Segmentation (EC / EO)"},
+    "grp_segmentation": {"ru": "Разметка интервалов (ЗГ / ОГ)", "en": "Interval Segmentation (EC / EO)"},
     "lbl_detect_mode": {"ru": "Способ поиска:", "en": "Detection mode:"},
     "mode_auto": {
         "ru": "Авто (метки файла или альфа-ритм)",
@@ -149,17 +149,19 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     "state_eo_short": {"ru": "ОГ (Открытые)", "en": "EO (Open)"},
     "state_ec_badge": {"ru": "ЗГ · Закрытые глаза", "en": "EC · Eyes Closed"},
     "state_eo_badge": {"ru": "ОГ · Открытые глаза", "en": "EO · Eyes Open"},
-    "grp_stats": {"ru": "2. Статистический отчёт (ЗГ vs ОГ)", "en": "2. Statistical Report (EC vs EO)"},
+    "grp_stats": {"ru": "Статистический отчёт (ЗГ vs ОГ)", "en": "Statistical Report (EC vs EO)"},
     "lbl_band": {"ru": "Частотный ритм:", "en": "Frequency band:"},
-    "band_alpha": {"ru": "Альфа (8–13 Гц)", "en": "Alpha (8–13 Hz)"},
+    "band_delta": {"ru": "Дельта (1–4 Гц)", "en": "Delta (1–4 Hz)"},
     "band_theta": {"ru": "Тета (4–8 Гц)", "en": "Theta (4–8 Hz)"},
-    "band_beta": {"ru": "Бета (13–30 Гц)", "en": "Beta (13–30 Hz)"},
-    "band_full": {"ru": "Весь спектр (1–40 Гц)", "en": "Full spectrum (1–40 Hz)"},
-    "btn_compare": {"ru": "Сравнить ЗГ и ОГ (отчёт)", "en": "Compare EC vs EO (Report)"},
-    "btn_tmap": {"ru": "3D-карта различий (t-статистика)", "en": "3D Difference Map (t-stat)"},
+    "band_alpha": {"ru": "Альфа (8–13 Гц)", "en": "Alpha (8–13 Hz)"},
+    "band_beta1": {"ru": "Бета-1 (13–17 Гц)", "en": "Beta-1 (13–17 Hz)"},
+    "band_beta2": {"ru": "Бета-2 (17–21 Гц)", "en": "Beta-2 (17–21 Hz)"},
+    "band_beta3": {"ru": "Бета-3 (21–25 Гц)", "en": "Beta-3 (21–25 Hz)"},
+    "band_beta4": {"ru": "Бета-4 (25–29 Гц)", "en": "Beta-4 (25–29 Hz)"},
+    "btn_compare": {"ru": "Сравнить ЗГ и ОГ", "en": "Compare EC vs EO"},
     "state_hint_empty": {
-        "ru": "Нажмите «Показать ЗГ / ОГ на графике» для разметки или «Сравнить ЗГ и ОГ (отчёт)» для расчёта таблицы.",
-        "en": "Click 'Show EC / EO on Plot' to highlight intervals or 'Compare EC vs EO (Report)' for statistics.",
+        "ru": "Нажмите «Показать ЗГ / ОГ на графике» для разметки или «Сравнить ЗГ и ОГ» для расчёта таблицы.",
+        "en": "Click 'Show EC / EO on Plot' to highlight intervals or 'Compare EC vs EO' for statistics.",
     },
     # Диалог отчёта сравнения ЗГ и ОГ
     "dlg_report_title": {
