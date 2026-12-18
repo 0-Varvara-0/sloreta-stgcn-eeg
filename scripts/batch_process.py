@@ -123,9 +123,11 @@ def preprocess_inplace(
     nyquist = float(raw.info["sfreq"]) / 2.0
 
     if notch_freq and 0 < notch_freq < nyquist:
-        raw.notch_filter(freqs=notch_freq, verbose=False)
-
-    raw.filter(l_freq=l_freq, h_freq=h_freq, fir_design="firwin", verbose=False)
+        notch_freqs = [f for f in (notch_freq, 2.0 * notch_freq) if f < nyquist]
+        raw.notch_filter(freqs=notch_freqs, verbose=False)
+        
+    ica_hfreq = max(h_freq, 100.0) if (use_ica and min(raw.info["sfreq"], ica_sfreq) > 202.0) else h_freq
+    raw.filter(l_freq=l_freq, h_freq=ica_hfreq, fir_design="firwin", verbose=False)
     raw.set_eeg_reference("average", projection=False, verbose=False)
 
     # После ФНЧ 40 Гц ресемплинг до 250 Гц сохраняет весь спектр и в 4 раза снижает RAM/время ICA
@@ -175,6 +177,9 @@ def preprocess_inplace(
             ica.exclude = exclude_idx
             ica.apply(raw, verbose=False)
         del ica
+
+    if ica_hfreq > h_freq:
+        raw.filter(l_freq=None, h_freq=h_freq, fir_design="firwin", verbose=False)
 
     rms_after = float(np.sqrt(np.mean(raw.get_data() ** 2)))
     return {
