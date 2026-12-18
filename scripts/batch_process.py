@@ -245,6 +245,7 @@ def compute_sloreta_raw_cached(
     fwd = fwd_cache[ch_key]
 
     noise_cov = mne.compute_raw_covariance(raw, verbose=False)
+    noise_cov = mne.cov.regularize(noise_cov, raw.info, eeg=0.05, verbose=False)
     inv = make_inverse_operator(raw.info, fwd, noise_cov, loose=0.2, depth=0.8, verbose=False)
     lambda2 = 1.0 / (snr ** 2)
     inv_prepared = prepare_inverse_operator(
