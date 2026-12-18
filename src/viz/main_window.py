@@ -1033,7 +1033,7 @@ class BrainViewerApp(QMainWindow):
             self._on_compare_states_clicked()
 
     def _on_load_eeg_clicked(self) -> None:
-        start_dir = "data/raw" if Path("data/raw").exists() else ""
+        start_dir = "data" if Path("data").exists() else ""
         path_str, _ = QFileDialog.getOpenFileName(
             self,
             tr("tb_open_eeg", self._lang),

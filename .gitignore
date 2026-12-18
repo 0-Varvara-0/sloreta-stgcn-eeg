@@ -18,3 +18,9 @@ data/processed/*
 
 .DS_Store
 .env
+# Сырые данные эксперимента и служебные файлы Windows
+data/fon/
+data/other/
+data/own/
+*.fdt
+*:Zone.Identifier
