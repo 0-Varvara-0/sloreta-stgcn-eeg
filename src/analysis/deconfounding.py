@@ -446,8 +446,9 @@ def add_within_subject_covariates(
         finite = vals[np.isfinite(vals)]
         if finite.size == 0:
             continue
-        vals[~np.isfinite(vals)] = float(np.median(finite))
-        out[col] = vals
+        global_med = float(np.median(finite))
+        out[col] = np.where(np.isfinite(vals), vals, np.nan)
+        out[col] = out[col].fillna(out.groupby(subject_col)[col].transform("mean")).fillna(global_med)
         subj_mean = out.groupby(subject_col)[col].transform("mean")
         w_col = f"{col}_within"
         out[w_col] = out[col] - subj_mean

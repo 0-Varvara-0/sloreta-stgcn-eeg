@@ -91,11 +91,9 @@ def main() -> None:
 
     print("\n=== 2. Смешанная модель LMM: fon vs other vs own (до vs после очистки от ковариат) ===")
     df_sum = pd.DataFrame(res["lmm_summary"])
-    show_ids = {"power_theta", "power_alpha", "power_beta2", "h_ws_morlet", "h_ws_dyadic", "h_pe", "c_mpr"}
-    df_show = df_sum[df_sum["metric_id"].isin(show_ids)].copy()
     print(f"{'Метрика':<34} {'Сост':<6} {'raw FDR':>8} {'proc FDR':>8} {'cln FDR':>8} {'raw p<0.05':>10} {'cln p<0.05':>10} {'ICC':>5} {'s2_rat':>6} {'maxF(cln)':>9}")
     print("-" * 113)
-    for _, r in df_show.iterrows():
+    for _, r in df_sum.iterrows():
         print(
             f"{r['metric_label'][:33]:<34} {r['state']:<6} "
             f"{int(r['raw_n_fdr']):>5d}/68 {int(r['proc_n_fdr']):>5d}/68 {int(r['clean_n_fdr']):>5d}/68 "

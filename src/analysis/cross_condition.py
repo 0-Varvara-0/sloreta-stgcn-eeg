@@ -258,6 +258,7 @@ def _classify_roi_verdict(
     clean_p: float,
     clean_q: float,
     raw_f: float,
+    proc_f: float,
     clean_f: float,
     max_pair_agree: float,
     loso_max_p: float,
@@ -268,10 +269,12 @@ def _classify_roi_verdict(
     min_cov_p = min((v["p"] for v in cov_effects.values()), default=1.0)
     rms_p = cov_effects.get(log_rms_key, {}).get("p", 1.0)
 
-    if raw_p < 0.01 and proc_p < 0.05 and clean_f < 0.6 * raw_f and rms_p < 0.01:
+    if raw_p < 0.01 and proc_p < 0.05 and clean_f < 0.7 * proc_f and rms_p < 0.01:
         return "RMS_ATTENUATED"
     if clean_p < 0.05 and raw_p >= 0.05 and min_cov_p < 0.01:
         return "COV_DRIVEN"
+    if clean_p < 0.05 and raw_p < 0.05 and clean_f >= 1.5 * proc_f and rms_p < 0.01:
+        return "COV_AMPLIFIED"
     if loso_sign_flip or (np.isfinite(loso_max_p) and loso_max_p >= 0.05):
         return "OUTLIER_SENSITIVE"
     if (clean_q < 0.05 or max(raw_p, proc_p, clean_p) < 0.01) and max_pair_agree >= 0.8:
@@ -408,6 +411,7 @@ def _run_lmm_suite(
 
         # Формируем строки по зонам + диагностика LOSO для кандидатов (min p < 0.05)
         n_cov_driven = 0
+        n_cov_amplified = 0
         n_rms_atten = 0
         n_outlier_sens = 0
         n_robust = 0
@@ -417,14 +421,17 @@ def _run_lmm_suite(
             sig_cln = float(mode_results["clean"]["sigma2"][r])
             sig_ratio = sig_cln / max(sig_raw, 1e-24)
 
-            # Сырое согласие знака по испытуемым для каждого контраста
-            agree_map: dict[str, int] = {}
-            for c_key in mode_results["raw"]["pair_p"]:
-                c_hi, c_lo = c_key.split("-", 1)
-                diffs = cube[:, cond_to_idx[c_hi], r] - cube[:, cond_to_idx[c_lo], r]
-                est_sign = mode_results["clean"]["pair_est"][c_key][r]
-                agree_map[c_key] = int(np.sum(diffs >= 0)) if est_sign >= 0 else int(np.sum(diffs <= 0))
-            max_pair_agree = max((v / max(n_subj, 1) for v in agree_map.values()), default=0.0)
+            # Сырое согласие знака по испытуемым отдельно для каждого режима
+            agree_by_mode: dict[str, dict[str, int]] = {}
+            for m_lbl in ("raw", "proc", "clean"):
+                am: dict[str, int] = {}
+                for c_key in mode_results[m_lbl]["pair_p"]:
+                    c_hi, c_lo = c_key.split("-", 1)
+                    diffs = cube[:, cond_to_idx[c_hi], r] - cube[:, cond_to_idx[c_lo], r]
+                    est_sign = mode_results[m_lbl]["pair_est"][c_key][r]
+                    am[c_key] = int(np.sum(diffs > 0.0)) if est_sign >= 0.0 else int(np.sum(diffs < 0.0))
+                agree_by_mode[m_lbl] = am
+            max_pair_agree = max((v / max(n_subj, 1) for v in agree_by_mode["clean"].values()), default=0.0)
 
             min_p_any = min(
                 float(mode_results["raw"]["p"][r]),
@@ -444,6 +451,7 @@ def _run_lmm_suite(
                     clean_p=float(mode_results["clean"]["p"][r]),
                     clean_q=float(mode_results["clean"]["q"][r]),
                     raw_f=float(mode_results["raw"]["f"][r]),
+                    proc_f=float(mode_results["proc"]["f"][r]),
                     clean_f=float(mode_results["clean"]["f"][r]),
                     max_pair_agree=max_pair_agree,
                     loso_max_p=float(loso["loso_max_p"]),
@@ -452,6 +460,8 @@ def _run_lmm_suite(
                 )
                 if verdict == "COV_DRIVEN":
                     n_cov_driven += 1
+                elif verdict == "COV_AMPLIFIED":
+                    n_cov_amplified += 1
                 elif verdict == "RMS_ATTENUATED":
                     n_rms_atten += 1
                 elif verdict == "OUTLIER_SENSITIVE":
@@ -477,17 +487,17 @@ def _run_lmm_suite(
                     "sigma2_ratio_vs_raw": float(sig_ratio) if mode_label == "clean" else float(mr["sigma2"][r] / max(sig_raw, 1e-24)),
                     "icc": float(icc_vals[r]),
                     "verdict": verdict,
-                    "loso_min_f": loso["loso_min_f"],
-                    "loso_max_p": loso["loso_max_p"],
-                    "loso_worst_subj": loso["loso_worst_subj"],
-                    "loso_sign_flip": loso["loso_sign_flip"],
+                    "loso_min_f": loso["loso_min_f"] if mode_label == "clean" else np.nan,
+                    "loso_max_p": loso["loso_max_p"] if mode_label == "clean" else np.nan,
+                    "loso_worst_subj": loso["loso_worst_subj"] if mode_label == "clean" else "",
+                    "loso_sign_flip": loso["loso_sign_flip"] if mode_label == "clean" else False,
                 }
                 for c_key in mr["pair_p"]:
                     row_d[f"est_{c_key}"] = float(mr["pair_est"][c_key][r])
                     row_d[f"t_{c_key}"] = float(mr["pair_t"][c_key][r])
                     row_d[f"p_{c_key}"] = float(mr["pair_p"][c_key][r])
                     row_d[f"q_{c_key}"] = float(mr["pair_q"][c_key][r])
-                    row_d[f"agree_{c_key}"] = int(agree_map[c_key])
+                    row_d[f"agree_{c_key}"] = int(agree_by_mode[mode_label][c_key])
                 for ck, cv in mr["fits"][r]["covariate_effects"].items():
                     row_d[f"cov_t_{ck}"] = float(cv["t"])
                     row_d[f"cov_p_{ck}"] = float(cv["p"])
@@ -518,6 +528,7 @@ def _run_lmm_suite(
             "mean_sigma2_ratio": float(np.mean(sig_ratios)),
             "n_robust": n_robust,
             "n_cov_driven": n_cov_driven,
+            "n_cov_amplified": n_cov_amplified,
             "n_rms_attenuated": n_rms_atten,
             "n_outlier_sensitive": n_outlier_sens,
             "cov_used": ",".join(mode_results["clean"]["covs"]),
@@ -733,6 +744,6 @@ def run_phase2_pipeline(
             "max_block_sec": max_block_sec,
             "morlet_scale_norm": morlet_scale_norm,
             "hws_cluster_metric": hws_cluster_metric,
-            "lmm_cov_mode": "within_1stage",
+            "lmm_cov_mode": "none" if deconfound_method.lower() == "none" else "within_1stage",
         },
     }
