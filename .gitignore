@@ -24,3 +24,5 @@ data/other/
 data/own/
 *.fdt
 *:Zone.Identifier
+
+results/**/*.npz
