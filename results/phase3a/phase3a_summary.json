@@ -1,0 +1,33 @@
+{
+  "params": {
+    "win_sec": 4.0,
+    "overlap": 0.5,
+    "boundary_pad_sec": 0.5,
+    "max_block_sec": null,
+    "density": 0.2,
+    "conditions": [
+      "fon",
+      "other",
+      "own"
+    ],
+    "n_subjects": 20,
+    "elapsed_sec": 89.26
+  },
+  "window_qc_totals": {
+    "ec_min": 88,
+    "ec_median": 154.5,
+    "ec_max": 272,
+    "ec_dropped_boundary": 61,
+    "eo_min": 63,
+    "eo_median": 143.0,
+    "eo_max": 576,
+    "eo_dropped_boundary": 53
+  },
+  "totals": {
+    "global_raw_fdr": 1,
+    "global_clean_fdr": 0,
+    "node_raw_fdr": 0,
+    "node_clean_fdr": 1,
+    "edge_screen_raw_fdr": 4
+  }
+}
