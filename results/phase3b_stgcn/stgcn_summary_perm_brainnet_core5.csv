@@ -1,0 +1,2 @@
+model,level,task,state,norm,adj_mode,bands,use_strength,use_psd,readout,c_hid,n_params,n_clips,clip_bal_mean,rec_bal_mean,rec_bal_std,ens_rec_bal,n_correct,n_total,p_oof,ci_lo,ci_hi,p_retrain,gate1_abs,gate2_abs,elapsed_s
+brainnet,rec,3class,EO,train_z,edges,core5,False,1,edge_pool,4,2275,60,,0.4033,0.051,0.45,27,60,0.003,0.3667,0.5333,0.1485,,,820.4

@@ -1,0 +1,4 @@
+model,level,task,state,norm,adj_mode,bands,use_strength,use_psd,readout,c_hid,n_params,n_clips,clip_bal_mean,rec_bal_mean,rec_bal_std,ens_rec_bal,n_correct,n_total,p_oof,ci_lo,ci_hi,p_retrain,gate1_abs,gate2_abs,elapsed_s
+brainnet,rec,3class,EO,train_z,edges,core5,False,0,edge_pool,4,1959,60,,0.39,0.0539,0.4167,25,60,0.0438,0.3167,0.5167,,,,64.9
+brainnet,rec,3class,EO,train_z,edges,core5,False,1,edge_pool,4,2275,60,,0.4033,0.051,0.45,27,60,0.003,0.3667,0.5333,,,,72.8
+brainnet,rec,3class,EO,train_z,edges,core5,False,2,edge_pool,4,319,60,,0.3467,0.0332,0.3333,20,60,0.6228,0.2833,0.3833,,,,41.4
