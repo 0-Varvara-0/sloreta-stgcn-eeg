@@ -68,6 +68,7 @@ def compute_sloreta_rois(
         if is_raw
         else mne.compute_covariance(inst, verbose=False)
     )
+    noise_cov = mne.cov.regularize(noise_cov, inst.info, eeg=0.05, verbose=False)
     inverse_operator = make_inverse_operator(
         inst.info, fwd, noise_cov, loose=0.2, depth=0.8, verbose=False
     )

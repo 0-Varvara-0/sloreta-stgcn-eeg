@@ -46,8 +46,13 @@ class ViewTab(QWidget):
         row1.addWidget(self.chk_scalp)
         row1.addWidget(self.chk_electrodes)
 
+        row1b = QHBoxLayout()
         self.chk_elec_labels = QCheckBox()
         self.chk_elec_labels.setChecked(True)
+        self.chk_conn_edges = QCheckBox()
+        self.chk_conn_edges.setChecked(True)
+        row1b.addWidget(self.chk_elec_labels)
+        row1b.addWidget(self.chk_conn_edges)
 
         row2 = QHBoxLayout()
         self.chk_lh = QCheckBox()
@@ -70,12 +75,19 @@ class ViewTab(QWidget):
         self.slider_thresh.setRange(0, 90)
         self.slider_thresh.setValue(20)
 
+        self.lbl_cortex_opacity = QLabel()
+        self.slider_cortex_opacity = QSlider(Qt.Orientation.Horizontal)
+        self.slider_cortex_opacity.setRange(15, 100)
+        self.slider_cortex_opacity.setValue(100)
+
         l_lay.addLayout(row1)
-        l_lay.addWidget(self.chk_elec_labels)
+        l_lay.addLayout(row1b)
         l_lay.addLayout(row2)
         l_lay.addLayout(cmap_row)
         l_lay.addWidget(self.lbl_thresh)
         l_lay.addWidget(self.slider_thresh)
+        l_lay.addWidget(self.lbl_cortex_opacity)
+        l_lay.addWidget(self.slider_cortex_opacity)
         layout.addWidget(self.gb_layers)
 
         # Топ-5 корковых зон
@@ -109,10 +121,14 @@ class ViewTab(QWidget):
         self.chk_scalp.setText(tr("chk_scalp", lang))
         self.chk_electrodes.setText(tr("chk_electrodes", lang))
         self.chk_elec_labels.setText(tr("chk_elec_labels", lang))
+        self.chk_conn_edges.setText(tr("chk_conn_edges", lang))
         self.chk_lh.setText(tr("chk_lh", lang))
         self.chk_rh.setText(tr("chk_rh", lang))
         self.lbl_cmap.setText(tr("lbl_cmap", lang))
         self.lbl_thresh.setText(tr("lbl_thresh", lang, val=self.slider_thresh.value()))
+        self.lbl_cortex_opacity.setText(
+            tr("lbl_cortex_opacity", lang, val=self.slider_cortex_opacity.value())
+        )
         self.gb_top_rois.setTitle(tr("grp_top_rois", lang))
         self.list_top_rois.setToolTip(tr("tip_top_rois", lang))
         self.gb_top_elecs.setTitle(tr("grp_top_elecs", lang))

@@ -5,17 +5,19 @@ import json
 import math
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import pandas as pd
 from scipy.signal.windows import dpss
 
 from src.analysis.group_comparison import BAND_SPECS
+from src.analysis.nonlinear import compute_subject_state_nonlinear
 from src.connectivity.static_graphs import extract_clean_windows, parse_boundary_times
 
 STATE_EC = 0
 STATE_EO = 1
+NL_FEATURE_IDS: tuple[str, ...] = ("h_ws_morlet", "h_ws_dyadic", "h_pe", "c_mpr")
 
 
 def _resolve_npy_path(root: Path, manifest_path: Path, rel_path: str) -> Path:
@@ -259,6 +261,18 @@ def _process_one_recording(task: dict[str, Any]) -> dict[str, Any]:
         axis=0,
     ).astype(np.float32)  # (2, B, R)
 
+    ec_iv_tuples = [(float(a), float(b)) for a, b in (task["ec_intervals"] or []) if float(b) > float(a)]
+    eo_iv_tuples = [(float(a), float(b)) for a, b in (task["eo_intervals"] or []) if float(b) > float(a)]
+    nl_ec = compute_subject_state_nonlinear(roi_data, sfreq, ec_iv_tuples, win_sec=4.0, overlap=0.5)
+    nl_eo = compute_subject_state_nonlinear(roi_data, sfreq, eo_iv_tuples, win_sec=4.0, overlap=0.5)
+    nl_rec_mean = np.stack(
+        [
+            np.stack([nl_ec[k] for k in NL_FEATURE_IDS], axis=0),
+            np.stack([nl_eo[k] for k in NL_FEATURE_IDS], axis=0),
+        ],
+        axis=0,
+    ).astype(np.float32)  # (2, 4, R)
+
     t0_ec = np.asarray([w[0] / sfreq for w in ec_wins], dtype=np.float32)
     t0_eo = np.asarray([w[0] / sfreq for w in eo_wins], dtype=np.float32)
 
@@ -281,6 +295,7 @@ def _process_one_recording(task: dict[str, Any]) -> dict[str, Any]:
         "dw_rec_mean": dw_rec_mean,
         "psd_rec_mean": psd_rec_mean,
         "str_rec_mean": str_rec_mean,
+        "nl_rec_mean": nl_rec_mean,
         "qc": {
             "subject_id": task["subject_id"],
             "condition": task["condition"],
@@ -310,6 +325,7 @@ def extract_dynamic_dataset(
     boundary_pad_sec: float = 0.5,
     out_dtype: str = "float32",
     workers: int = 4,
+    progress_cb: Callable[[int, int, str], None] | None = None,
 ) -> Path:
     root = manifest_path.resolve().parent.parent.parent
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -376,30 +392,37 @@ def extract_dynamic_dataset(
         for i, task in enumerate(tasks, 1):
             r = _process_one_recording(task)
             results_by_key[(r["s_idx"], r["c_idx"])] = r
+            q = r["qc"]
+            msg = (
+                f"[{i}/{len(tasks)}] {q['subject_id']} ({q['condition']}): "
+                f"EC={q['n_win_ec']}, EO={q['n_win_eo']}"
+            )
+            if progress_cb is not None:
+                progress_cb(i, len(tasks), msg)
             if i % 10 == 0 or i == len(tasks):
-                q = r["qc"]
-                print(
-                    f"  [{i}/{len(tasks)}] {q['subject_id']} ({q['condition']}): "
-                    f"EC={q['n_win_ec']} (drop {q['drop_ec']}), EO={q['n_win_eo']} (drop {q['drop_eo']})"
-                )
+                print(f"  {msg}")
     else:
         with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as pool:
             futs = [pool.submit(_process_one_recording, t) for t in tasks]
             for i, fut in enumerate(concurrent.futures.as_completed(futs), 1):
                 r = fut.result()
                 results_by_key[(r["s_idx"], r["c_idx"])] = r
+                q = r["qc"]
+                msg = (
+                    f"[{i}/{len(tasks)}] {q['subject_id']} ({q['condition']}): "
+                    f"EC={q['n_win_ec']}, EO={q['n_win_eo']}"
+                )
+                if progress_cb is not None:
+                    progress_cb(i, len(tasks), msg)
                 if i % 10 == 0 or i == len(tasks):
-                    q = r["qc"]
-                    print(
-                        f"  [{i}/{len(tasks)}] {q['subject_id']} ({q['condition']}): "
-                        f"EC={q['n_win_ec']} (drop {q['drop_ec']}), EO={q['n_win_eo']} (drop {q['drop_eo']})"
-                    )
+                    print(f"  {msg}")
 
     dw_chunks, psd_chunks, state_chunks, blk_chunks, t0_chunks, lrms_chunks = [], [], [], [], [], []
     subj_chunks, cond_chunks = [], []
     rec_dwpli_mean = np.empty((n_subj, n_cond, 2, n_bands, n_edges), dtype=np.float32)
     rec_psd_mean = np.empty((n_subj, n_cond, 2, n_bands, n_roi), dtype=np.float32)
     rec_strength_mean = np.empty((n_subj, n_cond, 2, n_bands, n_roi), dtype=np.float32)
+    rec_nl_mean = np.empty((n_subj, n_cond, 2, len(NL_FEATURE_IDS), n_roi), dtype=np.float32)
     qc_rows: list[dict[str, Any]] = []
     block_offset = 0
 
@@ -419,6 +442,7 @@ def extract_dynamic_dataset(
             rec_dwpli_mean[s_idx, c_idx] = r["dw_rec_mean"]
             rec_psd_mean[s_idx, c_idx] = r["psd_rec_mean"]
             rec_strength_mean[s_idx, c_idx] = r["str_rec_mean"]
+            rec_nl_mean[s_idx, c_idx] = r["nl_rec_mean"]
             qc_rows.append(r["qc"])
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -435,6 +459,7 @@ def extract_dynamic_dataset(
         "freq_stride_hz": float(freq_stride_hz),
         "boundary_pad_sec": float(boundary_pad_sec),
         "out_dtype": out_dtype,
+        "nl_features": list(NL_FEATURE_IDS),
     }
     npz_path = out_dir / "dynamic_dwpli.npz"
     np.savez(
@@ -450,9 +475,11 @@ def extract_dynamic_dataset(
         rec_dwpli_mean=rec_dwpli_mean,
         rec_psd_mean=rec_psd_mean,
         rec_strength_mean=rec_strength_mean,
+        rec_nl_mean=rec_nl_mean,
         subjects=np.asarray(common_subjects, dtype=str),
         conditions=np.asarray(conditions, dtype=str),
         band_ids=np.asarray(band_ids, dtype=str),
+        nl_ids=np.asarray(NL_FEATURE_IDS, dtype=str),
         roi_names=np.asarray(roi_names, dtype=str),
         triu_i=triu_i.astype(np.int16),
         triu_j=triu_j.astype(np.int16),
@@ -466,3 +493,62 @@ def extract_dynamic_dataset(
         f"drop={int(qc_df['drop_ec'].sum() + qc_df['drop_eo'].sum())}"
     )
     return npz_path
+
+
+def compute_recording_ai_features(
+    roi_data: np.ndarray,
+    sfreq: float,
+    band_names: list[str],
+    intervals: list[tuple[float, float]] | None = None,
+    nl_names: list[str] | None = None,
+    win_sec: float = 8.0,
+    overlap: float = 0.5,
+    half_bw: float = 1.0,
+    freq_stride_hz: float = 0.5,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Считает multitaper dwPLI, log-PSD и нелинейные признаки Россо для одной открытой записи."""
+    arr = np.asarray(roi_data, dtype=np.float32)
+    n_roi, n_samples = int(arr.shape[0]), int(arr.shape[1])
+    triu_i, triu_j = np.triu_indices(n_roi, k=1)
+
+    if not intervals:
+        use_intervals = [(0.0, float(n_samples) / float(sfreq))]
+    else:
+        use_intervals = [(float(a), float(b)) for a, b in intervals if float(b) > float(a)]
+
+    band_map = {str(b["id"]): b for b in BAND_SPECS}
+    selected_bands = [band_map[b] for b in band_names]
+
+    windows: list[tuple[int, int]] = []
+    chosen_win = float(win_sec)
+    for cur_win in (float(win_sec), 4.0, 2.0):
+        windows, _ = extract_clean_windows(
+            n_samples=n_samples,
+            sfreq=sfreq,
+            intervals=use_intervals,
+            win_sec=cur_win,
+            overlap=overlap,
+        )
+        if len(windows) >= 1:
+            chosen_win = cur_win
+            break
+
+    if not windows:
+        raise ValueError("Слишком короткая запись или интервал для извлечения признаков ИИ.")
+
+    rms = max(float(np.sqrt(np.mean(arr.astype(np.float64) ** 2))), 1e-12)
+    mt_cfg = _build_mt_cache(sfreq, chosen_win, half_bw, freq_stride_hz, selected_bands)
+    dw_snaps, psd_snaps, _ = compute_multitaper_snapshots(
+        arr, sfreq, windows, mt_cfg, triu_i, triu_j, rms, np.dtype("float32")
+    )
+    dw_mean = np.mean(dw_snaps.astype(np.float64), axis=0).astype(np.float32)
+    psd_mean = np.mean(psd_snaps.astype(np.float64), axis=0).astype(np.float32)
+
+    nl_out: np.ndarray | None = None
+    if nl_names:
+        nl_res = compute_subject_state_nonlinear(
+            arr, sfreq, use_intervals, win_sec=min(4.0, chosen_win), overlap=0.5
+        )
+        nl_out = np.stack([nl_res[k] for k in nl_names], axis=0).astype(np.float32)
+
+    return dw_mean, psd_mean, nl_out

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -7,7 +8,57 @@ import mne
 import numpy as np
 from scipy import ndimage, signal, stats
 
+from src.analysis.group_comparison import BAND_SPECS, fdr_bh
+from src.analysis.nonlinear import (
+    compute_entropy_complexity_plane,
+    compute_rosso_wavelet_entropy,
+)
 from src.viz.i18n import translate_roi_name
+
+STATE_ALGORITHMS: list[dict[str, Any]] = [
+    {
+        "id": "power",
+        "needs_band": True,
+        "label_ru": "Спектральная мощность (Welch, дБ)",
+        "label_en": "Spectral Power (Welch, dB)",
+    },
+    {
+        "id": "spec_entropy",
+        "needs_band": False,
+        "label_ru": "Спектральная энтропия Шеннона (Welch)",
+        "label_en": "Shannon Spectral Entropy (Welch)",
+    },
+    {
+        "id": "h_ws_morlet",
+        "needs_band": False,
+        "label_ru": "Вейвлет-энтропия Россо — Morlet (H_WS)",
+        "label_en": "Rosso Wavelet Entropy — Morlet (H_WS)",
+    },
+    {
+        "id": "h_ws_dyadic",
+        "needs_band": False,
+        "label_ru": "Вейвлет-энтропия Россо — Октавные (H_WS)",
+        "label_en": "Rosso Wavelet Entropy — Dyadic (H_WS)",
+    },
+    {
+        "id": "h_ws_dwt",
+        "needs_band": False,
+        "label_ru": "Вейвлет-энтропия Россо — DWT db4 (H_WS)",
+        "label_en": "Rosso Wavelet Entropy — DWT db4 (H_WS)",
+    },
+    {
+        "id": "h_pe",
+        "needs_band": False,
+        "label_ru": "Перестановочная энтропия Bandt–Pompe (H_PE)",
+        "label_en": "Permutation Entropy Bandt–Pompe (H_PE)",
+    },
+    {
+        "id": "c_mpr",
+        "needs_band": False,
+        "label_ru": "Статистическая сложность Россо (C_MPR)",
+        "label_en": "Rosso Statistical Complexity (C_MPR)",
+    },
+]
 
 _EC_PATTERNS = re.compile(
     r"(^ec$|eyes[_\s-]*clos|clos|зг|закрыт|s\s*1\b|^1$|^11$)",
@@ -211,23 +262,6 @@ def auto_detect_ec_eo_from_signal(
 
     return ec_intervals, eo_intervals
 
-
-def _fdr_bh(p_vals: np.ndarray) -> np.ndarray:
-    """Поправка на множественные сравнения Бенджамини — Хохберга (FDR)."""
-    p = np.asarray(p_vals, dtype=np.float64).ravel()
-    n = len(p)
-    if n == 0:
-        return p
-    order = np.argsort(p)
-    ranked_p = p[order]
-    q = ranked_p * n / np.arange(1, n + 1, dtype=np.float64)
-    q = np.minimum.accumulate(q[::-1])[::-1]
-    q = np.clip(q, 0.0, 1.0)
-    out = np.empty_like(q)
-    out[order] = q
-    return out
-
-
 def _extract_band_features(
     roi_data: np.ndarray,
     sfreq: float,
@@ -331,6 +365,59 @@ def _cross_val_ec_eo_accuracy(X_ec: np.ndarray, X_eo: np.ndarray) -> float | Non
     return (100.0 * correct / total) if total > 0 else None
 
 
+def _extract_algorithm_windows(
+    roi_data: np.ndarray,
+    sfreq: float,
+    intervals: list[tuple[float, float]],
+    algorithm: str,
+    fmin: float,
+    fmax: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    algo = algorithm.lower().strip()
+    if algo == "power":
+        return _extract_band_features(roi_data, sfreq, intervals, fmin, fmax)
+    if algo == "spec_entropy":
+        _, H_mat = _extract_band_features(roi_data, sfreq, intervals, fmin, fmax)
+        return H_mat, H_mat
+
+    last_mat: np.ndarray | None = None
+    for win_sec in (4.0, 2.0):
+        if algo == "h_ws_morlet":
+            res = compute_rosso_wavelet_entropy(
+                roi_data, sfreq, intervals=intervals, method="morlet", win_sec=win_sec, overlap=0.5
+            )
+            mat = res["windows"].astype(np.float64)
+        elif algo == "h_ws_dyadic":
+            res = compute_rosso_wavelet_entropy(
+                roi_data, sfreq, intervals=intervals, method="dyadic", win_sec=win_sec, overlap=0.5
+            )
+            mat = res["windows"].astype(np.float64)
+        elif algo == "h_ws_dwt":
+            res = compute_rosso_wavelet_entropy(
+                roi_data, sfreq, intervals=intervals, method="dwt", win_sec=win_sec, overlap=0.5
+            )
+            mat = res["windows"].astype(np.float64)
+        elif algo == "h_pe":
+            res = compute_entropy_complexity_plane(
+                roi_data, sfreq, intervals=intervals, win_sec=win_sec, overlap=0.5
+            )
+            mat = res["h_pe_windows"].astype(np.float64)
+        elif algo == "c_mpr":
+            res = compute_entropy_complexity_plane(
+                roi_data, sfreq, intervals=intervals, win_sec=win_sec, overlap=0.5
+            )
+            mat = res["c_mpr_windows"].astype(np.float64)
+        else:
+            raise ValueError(f"Неизвестный алгоритм анализа состояний: '{algorithm}'.")
+
+        last_mat = mat
+        if mat.shape[0] >= 2:
+            return mat, mat
+
+    assert last_mat is not None
+    return last_mat, last_mat
+
+
 def compare_ec_eo_states(
     roi_data: np.ndarray,
     sfreq: float,
@@ -341,32 +428,48 @@ def compare_ec_eo_states(
     fmax: float = 13.0,
     band_label: str = "Альфа (8–13 Гц)",
     lang: str = "ru",
+    algorithm: str = "power",
 ) -> dict[str, Any]:
-    """Сравнивает состояния ЗГ (EC) и ОГ (EO) по 68 зонам sLORETA (критерий Стьюдента + FDR)."""
-    X_ec, H_ec = _extract_band_features(roi_data, sfreq, ec_intervals, fmin, fmax)
-    X_eo, H_eo = _extract_band_features(roi_data, sfreq, eo_intervals, fmin, fmax)
+    """Сравнивает состояния ЗГ (EC) и ОГ (EO) по 68 зонам sLORETA выбранным алгоритмом (t-test + FDR)."""
+    algo = algorithm.lower().strip()
+    spec = next((a for a in STATE_ALGORITHMS if a["id"] == algo), STATE_ALGORITHMS[0])
+    algo_label = str(spec["label_ru" if lang == "ru" else "label_en"])
+    is_power = algo == "power"
+
+    X_ec, H_ec = _extract_algorithm_windows(roi_data, sfreq, ec_intervals, algo, fmin, fmax)
+    X_eo, H_eo = _extract_algorithm_windows(roi_data, sfreq, eo_intervals, algo, fmin, fmax)
 
     if X_ec.shape[0] < 2 or X_eo.shape[0] < 2:
         raise ValueError(
-            "Недостаточно данных в интервалах ЗГ или ОГ (нужно минимум 2 окна по 2 с)."
+            "Недостаточно данных в интервалах ЗГ или ОГ (нужно минимум 2 окна)."
         )
 
     t_vals, p_vals = stats.ttest_ind(X_ec, X_eo, axis=0, equal_var=False)
     t_vals = np.nan_to_num(t_vals, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
     p_vals = np.nan_to_num(p_vals, nan=1.0, posinf=1.0, neginf=1.0)
-    p_fdr = _fdr_bh(p_vals)
+    p_fdr = fdr_bh(p_vals)
 
-    mean_ec_db = np.mean(X_ec, axis=0)
-    mean_eo_db = np.mean(X_eo, axis=0)
-    diff_db = mean_ec_db - mean_eo_db
-    suppression_pct = (1.0 - np.power(10.0, -diff_db / 10.0)) * 100.0
+    mean_ec = np.mean(X_ec, axis=0)
+    mean_eo = np.mean(X_eo, axis=0)
+    diff_mean = mean_ec - mean_eo
 
-    sig_mask = p_fdr < 0.05
-    t_map_3d = np.where(sig_mask & (t_vals > 0), t_vals, 0.0).astype(np.float32)
-    if np.max(t_map_3d) <= 1e-6:
-        t_map_3d = np.maximum(t_vals, 0.0).astype(np.float32)
+    if is_power:
+        suppression_pct = (1.0 - np.power(10.0, -diff_mean / 10.0)) * 100.0
+        sig_mask = p_fdr < 0.05
+        t_map_3d = np.where(sig_mask & (t_vals > 0), t_vals, 0.0).astype(np.float32)
+        if np.max(t_map_3d) <= 1e-6:
+            t_map_3d = np.maximum(t_vals, 0.0).astype(np.float32)
+        top_order = np.argsort(t_vals)[::-1][:10]
+        header_label = f"{algo_label} — {band_label}"
+    else:
+        suppression_pct = (diff_mean / np.maximum(np.abs(mean_ec), 1e-6)) * 100.0
+        sig_mask = p_fdr < 0.05
+        t_map_3d = np.where(sig_mask, np.abs(t_vals), 0.0).astype(np.float32)
+        if np.max(t_map_3d) <= 1e-6:
+            t_map_3d = np.abs(t_vals).astype(np.float32)
+        top_order = np.argsort(np.abs(t_vals))[::-1][:10]
+        header_label = algo_label
 
-    top_order = np.argsort(t_vals)[::-1][:10]
     top_regions = []
     for idx in top_order:
         raw_name = roi_names[idx] if idx < len(roi_names) else f"ROI {idx + 1}"
@@ -385,7 +488,9 @@ def compare_ec_eo_states(
     cv_acc = _cross_val_ec_eo_accuracy(X_ec, X_eo)
 
     return {
-        "band_label": band_label,
+        "algorithm": algo,
+        "algo_label": algo_label,
+        "band_label": header_label,
         "n_windows_ec": int(X_ec.shape[0]),
         "n_windows_eo": int(X_eo.shape[0]),
         "t_values": t_vals,
@@ -394,8 +499,411 @@ def compare_ec_eo_states(
         "n_significant_fdr": int(np.sum(sig_mask)),
         "t_map_3d": t_map_3d,
         "suppression_pct": suppression_pct,
+        "diff_mean": diff_mean,
+        "metric_ec_mean": float(np.mean(X_ec)),
+        "metric_eo_mean": float(np.mean(X_eo)),
         "entropy_ec_mean": float(np.mean(H_ec)),
         "entropy_eo_mean": float(np.mean(H_eo)),
         "cv_accuracy": cv_acc,
         "top_regions": top_regions,
     }
+
+
+def compute_rosso_hc_bounds(order: int = 4, n_points: int = 90) -> dict[str, list[float]]:
+    """
+    Теоретические границы Martin–Plastino–Rosso C_min(H) и C_max(H)
+    для плоскости «энтропия — сложность» при порядке перестановок d=order (N=d!).
+    """
+    n_perm = math.factorial(int(order))
+    log_n = math.log(n_perm)
+    p_u = np.full(n_perm, 1.0 / float(n_perm), dtype=np.float64)
+
+    pe_star = np.zeros(n_perm, dtype=np.float64)
+    pe_star[0] = 1.0
+    m_star = 0.5 * (pe_star + p_u)
+    s_m_star = -float(np.sum(np.where(m_star > 0.0, m_star * np.log(np.maximum(m_star, 1e-30)), 0.0)))
+    q0 = 1.0 / max(s_m_star - 0.5 * log_n, 1e-18)
+
+    def _hc(p: np.ndarray) -> tuple[float, float]:
+        mask = p > 0.0
+        s_p = -float(np.sum(p[mask] * np.log(p[mask])))
+        h_val = s_p / log_n
+        m_mix = 0.5 * (p + p_u)
+        s_mix = -float(np.sum(m_mix * np.log(np.maximum(m_mix, 1e-30))))
+        js = max(0.0, s_mix - 0.5 * s_p - 0.5 * log_n)
+        return min(1.0, max(0.0, h_val)), min(1.0, max(0.0, q0 * js * h_val))
+
+    h_min: list[float] = []
+    c_min: list[float] = []
+    for pv in np.linspace(1.0, 1.0 / float(n_perm), max(20, int(n_points))):
+        p = np.full(n_perm, (1.0 - float(pv)) / float(n_perm - 1), dtype=np.float64)
+        p[0] = float(pv)
+        h_v, c_v = _hc(p)
+        h_min.append(h_v)
+        c_min.append(c_v)
+
+    h_max: list[float] = []
+    c_max: list[float] = []
+    per_seg = max(8, int(n_points) // max(1, n_perm - 1))
+    for m in range(1, n_perm):
+        for pv in np.linspace(0.0, 1.0 / float(m + 1), per_seg):
+            p = np.zeros(n_perm, dtype=np.float64)
+            p[:m] = (1.0 - float(pv)) / float(m)
+            p[m] = float(pv)
+            h_v, c_v = _hc(p)
+            h_max.append(h_v)
+            c_max.append(c_v)
+
+    return {"h_min": h_min, "c_min": c_min, "h_max": h_max, "c_max": c_max}
+
+
+def _collect_signal_windows(
+    roi_data: np.ndarray,
+    sfreq: float,
+    intervals: list[tuple[float, float]] | None,
+    win_sec: float = 2.0,
+    overlap: float = 0.5,
+) -> list[np.ndarray]:
+    arr = np.asarray(roi_data, dtype=np.float64)
+    n_samples = arr.shape[1]
+    use_iv = (
+        [(0.0, float(n_samples) / float(sfreq))]
+        if not intervals
+        else [(float(a), float(b)) for a, b in intervals if float(b) > float(a)]
+    )
+    win_samples = max(32, int(round(win_sec * sfreq)))
+    step_samples = max(8, int(round(win_samples * (1.0 - overlap))))
+
+    windows: list[np.ndarray] = []
+    for t0, t1 in use_iv:
+        i0 = max(0, int(round(t0 * sfreq)))
+        i1 = min(n_samples, int(round(t1 * sfreq)))
+        if i1 - i0 < 32:
+            continue
+        seg = arr[:, i0:i1]
+        if seg.shape[1] < win_samples:
+            windows.append(seg)
+        else:
+            for pos in range(0, seg.shape[1] - win_samples + 1, step_samples):
+                windows.append(seg[:, pos : pos + win_samples])
+    return windows
+
+
+def analyze_single_recording_algorithm(
+    roi_data: np.ndarray,
+    sfreq: float,
+    roi_names: list[str],
+    algorithm: str = "power",
+    intervals: list[tuple[float, float]] | None = None,
+    fmin: float = 8.0,
+    fmax: float = 13.0,
+    band_label: str = "Альфа (8–13 Гц)",
+    segment_label: str = "Вся запись",
+    lang: str = "ru",
+) -> dict[str, Any]:
+    """
+    Самостоятельный расчёт одного из 7 алгоритмов на текущей записи (без обязательного сравнения ЗГ/ОГ).
+    Возвращает собственную 3D-карту по 68 зонам, таблицу всех зон, данные профильного графика и пояснение.
+    """
+    algo = algorithm.lower().strip()
+    spec = next((a for a in STATE_ALGORITHMS if a["id"] == algo), STATE_ALGORITHMS[0])
+    algo_label = str(spec["label_ru" if lang == "ru" else "label_en"])
+    arr = np.asarray(roi_data, dtype=np.float32)
+    n_rois = int(arr.shape[0])
+
+    # 1. Спектральная мощность (Welch) по всем 7 ритмам
+    if algo == "power":
+        windows = _collect_signal_windows(arr, sfreq, intervals, win_sec=2.0, overlap=0.5)
+        if not windows:
+            raise ValueError("Недостаточно данных в выбранном сегменте для спектрального анализа.")
+
+        n_bands = len(BAND_SPECS)
+        band_db_wins = np.zeros((len(windows), n_bands, n_rois), dtype=np.float64)
+        band_rel_wins = np.zeros((len(windows), n_bands, n_rois), dtype=np.float64)
+        sel_rel_wins = np.zeros((len(windows), n_rois), dtype=np.float64)
+        sel_db_wins = np.zeros((len(windows), n_rois), dtype=np.float64)
+
+        for w_idx, w in enumerate(windows):
+            nperseg = min(w.shape[1], max(32, int(round(sfreq * 2.0))))
+            freqs, psd = signal.welch(w, fs=sfreq, nperseg=nperseg, axis=1)
+            broad_mask = (freqs >= 1.0) & (freqs <= min(30.0, sfreq * 0.48))
+            total_p = np.sum(psd[:, broad_mask], axis=1) + 1e-24
+
+            for b_i, b in enumerate(BAND_SPECS):
+                m = (freqs >= float(b["fmin"])) & (freqs <= float(b["fmax"]))
+                if not np.any(m):
+                    m[int(np.argmin(np.abs(freqs - 0.5 * (float(b["fmin"]) + float(b["fmax"])))))] = True
+                bp_mean = np.mean(psd[:, m], axis=1)
+                bp_sum = np.sum(psd[:, m], axis=1)
+                band_db_wins[w_idx, b_i] = 10.0 * np.log10(np.maximum(bp_mean, 1e-24))
+                band_rel_wins[w_idx, b_i] = 100.0 * bp_sum / total_p
+
+            sm = (freqs >= float(fmin)) & (freqs <= float(fmax))
+            if not np.any(sm):
+                sm[int(np.argmin(np.abs(freqs - 0.5 * (float(fmin) + float(fmax)))))] = True
+            sel_db_wins[w_idx] = 10.0 * np.log10(np.maximum(np.mean(psd[:, sm], axis=1), 1e-24))
+            sel_rel_wins[w_idx] = 100.0 * np.sum(psd[:, sm], axis=1) / total_p
+
+        values_mean = np.mean(sel_rel_wins, axis=0)
+        values_std = np.std(sel_rel_wins, axis=0, ddof=1 if len(windows) > 1 else 0)
+        sel_db_mean = np.mean(sel_db_wins, axis=0)
+        band_rel_roi = np.mean(band_rel_wins, axis=0)  # (7, 68)
+        band_rel_global = np.mean(band_rel_roi, axis=1)
+        band_db_global = np.mean(band_db_wins, axis=(0, 2))
+        band_names_loc = [str(b["label_en" if lang == "en" else "label_ru"]).split(" ")[0] for b in BAND_SPECS]
+        dom_band_idx = np.argmax(band_rel_roi, axis=0)
+        dom_global_idx = int(np.argmax(band_rel_global))
+
+        sel_band_idx = next(
+            (i for i, b in enumerate(BAND_SPECS) if abs(float(b["fmin"]) - float(fmin)) < 0.2),
+            2,
+        )
+        map_3d = np.maximum(values_mean, 0.0).astype(np.float32)
+
+        order_idx = np.argsort(values_mean)[::-1]
+        rows = []
+        for idx in order_idx:
+            raw_name = roi_names[idx] if idx < len(roi_names) else f"ROI {idx + 1}"
+            rows.append(
+                {
+                    "roi_idx": int(idx),
+                    "raw_name": raw_name,
+                    "loc_name": translate_roi_name(raw_name, lang=lang, include_raw=False),
+                    "value": float(values_mean[idx]),
+                    "std": float(values_std[idx]),
+                    "extra": f"{sel_db_mean[idx]:.1f} дБ | дом.: {band_names_loc[int(dom_band_idx[idx])]}",
+                }
+            )
+
+        top3 = ", ".join(r["loc_name"] for r in rows[:3])
+        summary_html = (
+            f"<b>{algo_label} — {band_label}</b> ({segment_label}, окон={len(windows)})<br>"
+            f"Средняя относительная доля выбранного ритма по коре: <b>{float(np.mean(values_mean)):.1f}%</b> "
+            f"(макс. <b>{float(np.max(values_mean)):.1f}%</b>). "
+            f"Преобладающий ритм в целом по записи: <b>{band_names_loc[dom_global_idx]} "
+            f"({band_rel_global[dom_global_idx]:.1f}%)</b>.<br>"
+            f"Наиболее выраженные зоны выбранного ритма: <i>{top3}</i>."
+        )
+        return {
+            "algorithm": algo,
+            "algo_label": f"{algo_label} — {band_label}",
+            "segment_label": segment_label,
+            "n_windows": len(windows),
+            "unit": "%",
+            "value_col_title": "Доля ритма (%)" if lang == "ru" else "Band Share (%)",
+            "extra_col_title": "Мощность / Дом. ритм" if lang == "ru" else "Power / Dominant",
+            "map_3d": map_3d,
+            "values_mean": values_mean,
+            "values_std": values_std,
+            "summary_html": summary_html,
+            "rows": rows,
+            "chart_type": "bands",
+            "chart_data": {
+                "labels": band_names_loc,
+                "rel_pct": [float(x) for x in band_rel_global],
+                "values_db": [float(x) for x in band_db_global],
+                "selected_idx": sel_band_idx,
+            },
+        }
+
+    # 2. Спектральная энтропия Шеннона (1–40 Гц)
+    if algo == "spec_entropy":
+        windows = _collect_signal_windows(arr, sfreq, intervals, win_sec=2.0, overlap=0.5)
+        if not windows:
+            raise ValueError("Недостаточно данных в выбранном сегменте для расчёта энтропии.")
+
+        ent_wins = np.zeros((len(windows), n_rois), dtype=np.float64)
+        peak_freqs = np.zeros((len(windows), n_rois), dtype=np.float64)
+        for w_idx, w in enumerate(windows):
+            nperseg = min(w.shape[1], max(32, int(round(sfreq * 2.0))))
+            freqs, psd = signal.welch(w, fs=sfreq, nperseg=nperseg, axis=1)
+            mask = (freqs >= 1.0) & (freqs <= min(40.0, sfreq * 0.48))
+            f_sub = freqs[mask]
+            psd_sub = np.maximum(psd[:, mask], 1e-24)
+            prob = psd_sub / np.sum(psd_sub, axis=1, keepdims=True)
+            ent_wins[w_idx] = -np.sum(prob * np.log(prob + 1e-18), axis=1) / math.log(max(2, prob.shape[1]))
+            peak_freqs[w_idx] = f_sub[np.argmax(psd_sub, axis=1)]
+
+        values_mean = np.mean(ent_wins, axis=0)
+        values_std = np.std(ent_wins, axis=0, ddof=1 if len(windows) > 1 else 0)
+        peak_mean = np.mean(peak_freqs, axis=0)
+        map_3d = np.clip(values_mean, 0.0, 1.0).astype(np.float32)
+
+        order_idx = np.argsort(values_mean)[::-1]
+        rows = []
+        for idx in order_idx:
+            raw_name = roi_names[idx] if idx < len(roi_names) else f"ROI {idx + 1}"
+            v = float(values_mean[idx])
+            regime = "Широкополосная" if v >= 0.78 else ("Умеренная" if v >= 0.62 else "Ритмичная (пик)")
+            rows.append(
+                {
+                    "roi_idx": int(idx),
+                    "raw_name": raw_name,
+                    "loc_name": translate_roi_name(raw_name, lang=lang, include_raw=False),
+                    "value": v,
+                    "std": float(values_std[idx]),
+                    "extra": f"пик ~{peak_mean[idx]:.1f} Гц ({regime})",
+                }
+            )
+
+        summary_html = (
+            f"<b>{algo_label}</b> ({segment_label}, окон={len(windows)})<br>"
+            f"Средняя спектральная энтропия по коре: <b>{float(np.mean(values_mean)):.3f}</b> "
+            f"(диапазон {float(np.min(values_mean)):.3f} – {float(np.max(values_mean)):.3f}).<br>"
+            f"Низкие значения указывают на выраженный доминирующий ритм (высокая синхронизация), "
+            f"высокие — на распределённый широкополосный/десинхронизированный спектр."
+        )
+        return {
+            "algorithm": algo,
+            "algo_label": algo_label,
+            "segment_label": segment_label,
+            "n_windows": len(windows),
+            "unit": "",
+            "value_col_title": "H_spec [0..1]",
+            "extra_col_title": "Пик / Режим" if lang == "ru" else "Peak / Regime",
+            "map_3d": map_3d,
+            "values_mean": values_mean,
+            "values_std": values_std,
+            "summary_html": summary_html,
+            "rows": rows,
+            "chart_type": "hist",
+            "chart_data": {
+                "values": [float(x) for x in values_mean],
+                "mean": float(np.mean(values_mean)),
+                "x_label": "Спектральная энтропия Шеннона H_spec" if lang == "ru" else "Shannon Spectral Entropy",
+            },
+        }
+
+    # 3–5. Вейвлет-энтропия Россо (Morlet / Dyadic / DWT db4)
+    if algo in ("h_ws_morlet", "h_ws_dyadic", "h_ws_dwt"):
+        method = algo.replace("h_ws_", "")
+        wres = compute_rosso_wavelet_entropy(
+            arr, sfreq, intervals=intervals, method=method, win_sec=4.0, overlap=0.5
+        )
+        values_mean = np.asarray(wres["mean"], dtype=np.float64)
+        values_std = np.asarray(wres["std"], dtype=np.float64)
+        rel_energy = np.asarray(wres["rel_energy"], dtype=np.float64)  # (68, n_scales)
+        scale_labels: list[str] = list(wres["scale_labels"])
+        mean_scale_pct = np.mean(rel_energy, axis=0) * 100.0
+        dom_scale_roi = np.argmax(rel_energy, axis=1)
+        dom_scale_global = int(np.argmax(mean_scale_pct))
+        map_3d = np.clip(values_mean, 0.0, 1.0).astype(np.float32)
+
+        order_idx = np.argsort(values_mean)[::-1]
+        rows = []
+        for idx in order_idx:
+            raw_name = roi_names[idx] if idx < len(roi_names) else f"ROI {idx + 1}"
+            s_i = int(dom_scale_roi[idx])
+            rows.append(
+                {
+                    "roi_idx": int(idx),
+                    "raw_name": raw_name,
+                    "loc_name": translate_roi_name(raw_name, lang=lang, include_raw=False),
+                    "value": float(values_mean[idx]),
+                    "std": float(values_std[idx]),
+                    "extra": f"{scale_labels[s_i]} ({rel_energy[idx, s_i] * 100.0:.1f}%)",
+                }
+            )
+
+        summary_html = (
+            f"<b>{algo_label}</b> ({segment_label}, окон={wres['n_windows']})<br>"
+            f"Средняя вейвлет-энтропия Россо H_WS: <b>{float(np.mean(values_mean)):.3f}</b> "
+            f"(мин. {float(np.min(values_mean)):.3f}, макс. {float(np.max(values_mean)):.3f}). "
+            f"Главный энергонесущий масштаб: <b>{scale_labels[dom_scale_global]} "
+            f"({mean_scale_pct[dom_scale_global]:.1f}%)</b>.<br>"
+            f"Чем ниже H_WS, тем сильнее энергия сосредоточена в одном частотно-временном масштабе; "
+            f"высокая H_WS отражает мультичастотную активность."
+        )
+        return {
+            "algorithm": algo,
+            "algo_label": algo_label,
+            "segment_label": segment_label,
+            "n_windows": int(wres["n_windows"]),
+            "unit": "",
+            "value_col_title": "H_WS [0..1]",
+            "extra_col_title": "Главный масштаб" if lang == "ru" else "Dominant Scale",
+            "map_3d": map_3d,
+            "values_mean": values_mean,
+            "values_std": values_std,
+            "summary_html": summary_html,
+            "rows": rows,
+            "chart_type": "scales",
+            "chart_data": {
+                "labels": scale_labels,
+                "rel_pct": [float(x) for x in mean_scale_pct],
+                "dominant_idx": dom_scale_global,
+            },
+        }
+
+    # 6–7. Плоскость Россо «Энтропия — Сложность» (H_PE и C_MPR)
+    if algo in ("h_pe", "c_mpr"):
+        pres = compute_entropy_complexity_plane(
+            arr, sfreq, intervals=intervals, order=4, delay=2, win_sec=4.0, overlap=0.5
+        )
+        h_mean = np.asarray(pres["h_pe_mean"], dtype=np.float64)
+        h_std = np.asarray(pres["h_pe_std"], dtype=np.float64)
+        c_mean = np.asarray(pres["c_mpr_mean"], dtype=np.float64)
+        c_std = np.asarray(pres["c_mpr_std"], dtype=np.float64)
+
+        is_c = algo == "c_mpr"
+        values_mean = c_mean if is_c else h_mean
+        values_std = c_std if is_c else h_std
+        map_3d = np.clip(values_mean, 0.0, 1.0).astype(np.float32)
+        bounds = compute_rosso_hc_bounds(order=int(pres["order"]), n_points=100)
+
+        order_idx = np.argsort(values_mean)[::-1]
+        rows = []
+        roi_loc_all = [
+            translate_roi_name(roi_names[i] if i < len(roi_names) else f"ROI {i + 1}", lang=lang, include_raw=False)
+            for i in range(n_rois)
+        ]
+        hemispheres = [
+            "lh" if (i < len(roi_names) and roi_names[i].endswith("-lh")) else "rh"
+            for i in range(n_rois)
+        ]
+        for idx in order_idx:
+            raw_name = roi_names[idx] if idx < len(roi_names) else f"ROI {idx + 1}"
+            extra_val = f"H_PE = {h_mean[idx]:.3f}" if is_c else f"C_MPR = {c_mean[idx]:.3f}"
+            rows.append(
+                {
+                    "roi_idx": int(idx),
+                    "raw_name": raw_name,
+                    "loc_name": roi_loc_all[idx],
+                    "value": float(values_mean[idx]),
+                    "std": float(values_std[idx]),
+                    "extra": extra_val,
+                }
+            )
+
+        summary_html = (
+            f"<b>{algo_label}</b> ({segment_label}, d={pres['order']}, τ={pres['delay']}, окон={pres['n_windows']})<br>"
+            f"Центр облака 68 зон на плоскости Россо: <b>H_PE = {float(np.mean(h_mean)):.3f}</b>, "
+            f"<b>C_MPR = {float(np.mean(c_mean)):.3f}</b>.<br>"
+            f"На диаграмме ниже каждая точка — корковая зона между теоретическими границами C_min и C_max: "
+            f"левее — более регулярная ритмика, правее — стохастическая динамика, "
+            f"выше по C_MPR — богатая структурированная нейродинамика."
+        )
+        return {
+            "algorithm": algo,
+            "algo_label": algo_label,
+            "segment_label": segment_label,
+            "n_windows": int(pres["n_windows"]),
+            "unit": "",
+            "value_col_title": "C_MPR [0..1]" if is_c else "H_PE [0..1]",
+            "extra_col_title": "Парная метрика (H_PE)" if is_c else "Парная метрика (C_MPR)",
+            "map_3d": map_3d,
+            "values_mean": values_mean,
+            "values_std": values_std,
+            "summary_html": summary_html,
+            "rows": rows,
+            "chart_type": "hc_plane",
+            "chart_data": {
+                "h_pe": [float(x) for x in h_mean],
+                "c_mpr": [float(x) for x in c_mean],
+                "roi_labels": roi_loc_all,
+                "hemispheres": hemispheres,
+                "bounds": bounds,
+            },
+        }
+
+    raise ValueError(f"Неизвестный алгоритм анализа: '{algorithm}'.")

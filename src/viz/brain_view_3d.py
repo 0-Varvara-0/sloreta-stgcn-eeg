@@ -61,9 +61,15 @@ class BrainView3DWidget(QWidget):
         self._elec_actor = None
         self._elec_labels_actor = None
         self._highlight_actor = None
+        self._edges_actor = None
 
         self._cmap: str = "inferno"
         self._threshold_ratio: float = 0.20
+        self._cortex_opacity: float = 1.0
+        self._edges_visible: bool = True
+        self._last_conn_matrix: np.ndarray | None = None
+        self._last_edges_top_k: int = 35
+        self._last_edges_min_weight: float = 0.0
         self._last_values: np.ndarray = np.zeros(len(self._roi_names), dtype=np.float32)
         self._last_vmax: float = 1.0
         self._scalp_visible: bool = True
@@ -486,6 +492,114 @@ class BrainView3DWidget(QWidget):
         if dists[nearest_idx] < 45.0:
             self.highlight_roi(nearest_idx)
             self.roi_clicked.emit(nearest_idx, self._roi_names[nearest_idx])
+
+    def set_scalar_bar_title(self, title: str) -> None:
+        try:
+            sbar = self.plotter.scalar_bar
+            if sbar is not None:
+                sbar.SetTitle(str(title))
+                self.plotter.render()
+        except Exception:
+            pass
+
+    def set_cortex_opacity(self, opacity: float) -> None:
+        self._cortex_opacity = float(np.clip(opacity, 0.10, 1.0))
+        for actor in (self._lh_actor, self._rh_actor):
+            if actor is not None:
+                actor.GetProperty().SetOpacity(self._cortex_opacity)
+        self.plotter.render()
+
+    def set_edges_visible(self, visible: bool) -> None:
+        self._edges_visible = bool(visible)
+        if self._edges_visible:
+            self._rebuild_connectivity_edges()
+        elif self._edges_actor is not None:
+            self._edges_actor.SetVisibility(False)
+        self.plotter.render()
+
+    def update_connectivity_graph(
+        self,
+        matrix: np.ndarray,
+        node_strength: np.ndarray | None = None,
+        top_k: int = 35,
+        min_weight: float = 0.0,
+    ) -> None:
+        """Отображает на 3D-мозге силу узлов (кора) и 3D-рёбра связности (трубки между центроидами)."""
+        self._last_conn_matrix = np.asarray(matrix, dtype=np.float32).copy()
+        self._last_edges_top_k = max(1, int(top_k))
+        self._last_edges_min_weight = float(max(0.0, min_weight))
+
+        if node_strength is not None:
+            self.update_activity(node_strength)
+        self._rebuild_connectivity_edges()
+        self.plotter.render()
+
+    def clear_connectivity_graph(self) -> None:
+        self._last_conn_matrix = None
+        if self._edges_actor is not None:
+            self.plotter.remove_actor(self._edges_actor, render=False)
+            self._edges_actor = None
+        self.plotter.render()
+
+    def _rebuild_connectivity_edges(self) -> None:
+        if self._edges_actor is not None:
+            self.plotter.remove_actor(self._edges_actor, render=False)
+            self._edges_actor = None
+
+        if (
+            not self._edges_visible
+            or self._last_conn_matrix is None
+            or self._roi_centroids is None
+        ):
+            return
+
+        mat = self._last_conn_matrix
+        n = len(self._roi_names)
+        if mat.shape != (n, n):
+            return
+
+        triu_i, triu_j = np.triu_indices(n, k=1)
+        weights = mat[triu_i, triu_j]
+        valid_c = np.linalg.norm(self._roi_centroids, axis=1) > 1e-3
+        mask = (
+            np.isfinite(weights)
+            & (weights > max(1e-6, self._last_edges_min_weight))
+            & valid_c[triu_i]
+            & valid_c[triu_j]
+        )
+        cand = np.where(mask)[0]
+        if cand.size == 0:
+            return
+
+        order = cand[np.argsort(weights[cand])[::-1][: self._last_edges_top_k]]
+        ri = triu_i[order]
+        rj = triu_j[order]
+        sel_w = weights[order].astype(np.float32)
+
+        lines = np.column_stack(
+            [np.full(len(order), 2, dtype=np.int64), ri.astype(np.int64), rj.astype(np.int64)]
+        ).ravel()
+        edge_mesh = pv.PolyData(self._roi_centroids.copy(), lines=lines)
+        edge_mesh.cell_data["weight"] = sel_w
+
+        w_min = float(np.min(sel_w))
+        w_max = float(np.max(sel_w))
+        if w_max - w_min < 1e-6:
+            w_min = max(0.0, w_max - 1e-3)
+
+        self._edges_actor = self.plotter.add_mesh(
+            edge_mesh,
+            scalars="weight",
+            cmap="cool",
+            clim=[w_min, w_max],
+            line_width=4.0,
+            render_lines_as_tubes=True,
+            show_scalar_bar=False,
+            pickable=False,
+            name="connectivity_edges",
+        )
+        if self._edges_actor is not None:
+            self._edges_actor.SetVisibility(self._edges_visible)
 
     def cleanup(self) -> None:
         try:

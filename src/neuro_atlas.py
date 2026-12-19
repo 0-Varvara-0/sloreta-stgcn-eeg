@@ -23,6 +23,13 @@ LOBE_SHORT_RU = {
     "other": "Прочие",
 }
 
+NL_LABELS_RU = {
+    "h_ws_morlet": "Вейвлет-энтропия Россо Morlet (H_WS)",
+    "h_ws_dyadic": "Вейвлет-энтропия Россо Октавная (H_WS)",
+    "h_pe": "Перестановочная энтропия (H_PE)",
+    "c_mpr": "Статистическая сложность Россо (C_MPR)",
+}
+
 # Стандартный атлас Desikan-Killiany (34 корковые зоны на полушарие = 68 ROI)
 DK_ATLAS: dict[str, tuple[str, str]] = {
     # Лобная доля (11)
@@ -180,8 +187,10 @@ def compute_single_indices(
     psd: np.ndarray,
     band_names: list[str],
     masks: dict[str, Any],
+    nl: np.ndarray | None = None,
+    nl_names: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Классические нейрофизиологические индексы одной записи (dwPLI + log-PSD)."""
+    """Нейрофизиологические индексы одной записи (dwPLI + log-PSD + опционально метрики Россо)."""
     n_roi = mat.shape[-1]
     strength = mat.sum(axis=2) / float(n_roi - 1)
 
@@ -202,8 +211,10 @@ def compute_single_indices(
     occ_alpha_strength = float(strength[alpha_idx, occ_mask].mean()) if occ_mask.any() else 0.0
     occ_alpha_psd = float(psd[alpha_idx, occ_mask].mean()) if occ_mask.any() else 0.0
 
+    use_nl = nl is not None and bool(nl_names)
     lobe_strength: dict[str, dict[str, float]] = {}
     lobe_psd: dict[str, dict[str, float]] = {}
+    lobe_nl: dict[str, dict[str, float]] = {}
     for lb in LOBE_ORDER:
         m = masks["lobe_masks"][lb]
         lobe_strength[lb] = {
@@ -214,6 +225,12 @@ def compute_single_indices(
             b_name: float(psd[b, m].mean()) if m.any() else 0.0
             for b, b_name in enumerate(band_names)
         }
+        if use_nl:
+            assert nl is not None and nl_names is not None
+            lobe_nl[lb] = {
+                n_name: float(nl[k, m].mean()) if m.any() else 0.0
+                for k, n_name in enumerate(nl_names)
+            }
 
     scalars = {
         "global_dwpli": float(edges.mean()),
@@ -232,10 +249,16 @@ def compute_single_indices(
         scalars[f"band_{b_name}_dwpli"] = float(edges[b].mean())
         scalars[f"band_{b_name}_psd"] = float(psd[b].mean())
 
+    if use_nl:
+        assert nl is not None and nl_names is not None
+        for k, n_name in enumerate(nl_names):
+            scalars[f"nl_{n_name}"] = float(nl[k].mean())
+
     return {
         "scalars": scalars,
         "lobe_strength": lobe_strength,
         "lobe_psd": lobe_psd,
+        "lobe_nl": lobe_nl,
         "strength_matrix": strength,
     }
 
@@ -249,10 +272,20 @@ def compute_transition_indices(
     psd_b: np.ndarray,
     band_names: list[str],
     masks: dict[str, Any],
+    nl_a: np.ndarray | None = None,
+    nl_b: np.ndarray | None = None,
+    nl_names: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Индексы перестройки состояния (B минус A): перестройка графа, альфа-реактивность, асимметрия, доли."""
-    idx_a = compute_single_indices(edges_a, mat_a, psd_a, band_names, masks)
-    idx_b = compute_single_indices(edges_b, mat_b, psd_b, band_names, masks)
+    """Индексы перестройки состояния (B минус A): граф, альфа-реактивность, асимметрия, нелинейная динамика."""
+    use_nl = nl_a is not None and nl_b is not None and bool(nl_names)
+    idx_a = compute_single_indices(
+        edges_a, mat_a, psd_a, band_names, masks,
+        nl=nl_a if use_nl else None, nl_names=nl_names if use_nl else None,
+    )
+    idx_b = compute_single_indices(
+        edges_b, mat_b, psd_b, band_names, masks,
+        nl=nl_b if use_nl else None, nl_names=nl_names if use_nl else None,
+    )
 
     va = edges_a.reshape(-1).astype(np.float64)
     vb = edges_b.reshape(-1).astype(np.float64)
@@ -291,8 +324,14 @@ def compute_transition_indices(
         scalars[f"delta_band_{b_name}_psd"] = sb[f"band_{b_name}_psd"] - sa[f"band_{b_name}_psd"]
         scalars[f"reconfig_cos_{b_name}"] = per_band_reconfig[b_name]
 
+    if use_nl:
+        assert nl_names is not None
+        for n_name in nl_names:
+            scalars[f"delta_nl_{n_name}"] = sb[f"nl_{n_name}"] - sa[f"nl_{n_name}"]
+
     lobe_strength_delta: dict[str, dict[str, float]] = {}
     lobe_psd_delta: dict[str, dict[str, float]] = {}
+    lobe_nl_delta: dict[str, dict[str, float]] = {}
     for lb in LOBE_ORDER:
         lobe_strength_delta[lb] = {
             b_name: idx_b["lobe_strength"][lb][b_name] - idx_a["lobe_strength"][lb][b_name]
@@ -302,12 +341,19 @@ def compute_transition_indices(
             b_name: idx_b["lobe_psd"][lb][b_name] - idx_a["lobe_psd"][lb][b_name]
             for b_name in band_names
         }
+        if use_nl:
+            assert nl_names is not None
+            lobe_nl_delta[lb] = {
+                n_name: idx_b["lobe_nl"][lb][n_name] - idx_a["lobe_nl"][lb][n_name]
+                for n_name in nl_names
+            }
 
     return {
         "scalars": scalars,
         "per_band_reconfig": per_band_reconfig,
         "lobe_strength_delta": lobe_strength_delta,
         "lobe_psd_delta": lobe_psd_delta,
+        "lobe_nl_delta": lobe_nl_delta,
         "idx_a": idx_a,
         "idx_b": idx_b,
     }

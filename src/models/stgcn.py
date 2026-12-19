@@ -156,11 +156,13 @@ class MiniBrainNetCNN(nn.Module):
         c_e2e: int = 4,
         use_psd: bool | int = False,
         dropout: float = 0.50,
+        n_node_feats: int | None = None,
     ) -> None:
         super().__init__()
         self.psd_mode = int(use_psd)
         self.use_edges = self.psd_mode in (0, 1)
         self.use_psd = self.psd_mode in (1, 2)
+        self.n_node_feats = int(n_bands) if n_node_feats is None else int(n_node_feats)
         self.drop = nn.Dropout(dropout)
 
         if self.use_edges:
@@ -173,7 +175,7 @@ class MiniBrainNetCNN(nn.Module):
             self.bn_g = nn.LayerNorm(c_e2e)
 
         if self.use_psd:
-            self.psd_conv = nn.Conv1d(n_bands, c_e2e, kernel_size=1, bias=True)
+            self.psd_conv = nn.Conv1d(self.n_node_feats, c_e2e, kernel_size=1, bias=True)
             self.w_n2g_psd = nn.Parameter(torch.zeros(c_e2e, n_roi))
             self.bn_p = nn.LayerNorm(c_e2e)
 

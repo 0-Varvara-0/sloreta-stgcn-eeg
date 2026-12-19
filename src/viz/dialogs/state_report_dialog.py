@@ -51,6 +51,8 @@ class StateComparisonDialog(QDialog):
         gb_summary = QGroupBox(self._result.get("band_label", ""))
         s_lay = QVBoxLayout(gb_summary)
 
+        algo = str(self._result.get("algorithm", "power"))
+        is_power = algo == "power"
         acc = self._result.get("cv_accuracy")
         acc_str = f"{acc:.1f}%" if acc is not None else "n/a"
         n_sig = self._result.get("n_significant_fdr", 0)
@@ -58,20 +60,30 @@ class StateComparisonDialog(QDialog):
         n_eo = self._result.get("n_windows_eo", 0)
         ent_ec = self._result.get("entropy_ec_mean", 0.0)
         ent_eo = self._result.get("entropy_eo_mean", 0.0)
+        m_ec = self._result.get("metric_ec_mean", ent_ec)
+        m_eo = self._result.get("metric_eo_mean", ent_eo)
 
         if self._lang == "en":
+            metric_line = (
+                f"<b>Shannon Entropy (EC → EO):</b> {ent_ec:.3f} → {ent_eo:.3f}"
+                if is_power
+                else f"<b>Mean Metric (EC → EO):</b> {m_ec:.4f} → {m_eo:.4f}"
+            )
             summary_html = (
-                f"<b>Analyzed Windows:</b> EC = {n_ec}, EO = {n_eo}  |  "
+                f"<b>Analyzed Windows:</b> EC = {n_ec}, EO = {n_eo}  |  "
                 f"<b>Significant Cortical Zones (FDR < 0.05):</b> {n_sig} / 68<br>"
-                f"<b>Rosso Spectral Entropy (EC → EO):</b> {ent_ec:.3f} → {ent_eo:.3f}  |  "
-                f"<b>Cross-Validation Accuracy:</b> {acc_str}"
+                f"{metric_line}  |  <b>Cross-Validation Accuracy:</b> {acc_str}"
             )
         else:
+            metric_line = (
+                f"<b>Спектральная энтропия (ЗГ → ОГ):</b> {ent_ec:.3f} → {ent_eo:.3f}"
+                if is_power
+                else f"<b>Среднее метрики (ЗГ → ОГ):</b> {m_ec:.4f} → {m_eo:.4f}"
+            )
             summary_html = (
-                f"<b>Окна анализа (по 2 с):</b> ЗГ = {n_ec}, ОГ = {n_eo}  |  "
+                f"<b>Окна анализа:</b> ЗГ = {n_ec}, ОГ = {n_eo}  |  "
                 f"<b>Достоверные зоны коры (FDR < 0.05):</b> {n_sig} из 68<br>"
-                f"<b>Спектральная энтропия Россо (ЗГ → ОГ):</b> {ent_ec:.3f} → {ent_eo:.3f}  |  "
-                f"<b>Точность кросс-валидации (CV):</b> {acc_str}"
+                f"{metric_line}  |  <b>Точность кросс-валидации (CV):</b> {acc_str}"
             )
 
         lbl_metrics = QLabel(summary_html)
@@ -79,15 +91,16 @@ class StateComparisonDialog(QDialog):
         s_lay.addWidget(lbl_metrics)
         layout.addWidget(gb_summary)
 
-        # Полная таблица всех 68 зон коры, отсортированная по t-статистике
+        # Полная таблица всех 68 зон коры
         self.table = QTableWidget(0, 5)
+        col5_key = "dlg_col_supp" if is_power else "dlg_col_diff"
         self.table.setHorizontalHeaderLabels(
             [
                 tr("dlg_col_roi", self._lang),
                 tr("dlg_col_t", self._lang),
                 tr("dlg_col_p", self._lang),
                 tr("dlg_col_fdr", self._lang),
-                tr("dlg_col_supp", self._lang),
+                tr(col5_key, self._lang),
             ]
         )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
@@ -122,7 +135,8 @@ class StateComparisonDialog(QDialog):
         p_fdr = np.asarray(self._result["p_fdr"], dtype=np.float64)
         supp = np.asarray(self._result["suppression_pct"], dtype=np.float64)
 
-        order = np.argsort(t_vals)[::-1]
+        is_power = str(self._result.get("algorithm", "power")) == "power"
+        order = np.argsort(t_vals)[::-1] if is_power else np.argsort(np.abs(t_vals))[::-1]
         self.table.setRowCount(len(order))
 
         bold_font = QFont()

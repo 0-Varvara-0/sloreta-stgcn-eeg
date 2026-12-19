@@ -19,6 +19,7 @@ from src.neuro_atlas import (
     LOBE_NAMES_RU,
     LOBE_ORDER,
     LOBE_SHORT_RU,
+    NL_LABELS_RU,
     build_roi_masks,
     compute_single_indices,
     compute_transition_indices,
@@ -138,6 +139,8 @@ class EEGStateAnalyzer:
         self.state = str(ckpt["state"])
         self.band_set = str(ckpt["band_set"])
         self.band_names: list[str] = list(ckpt["band_names"])
+        self.use_psd_feat: bool = bool(ckpt.get("use_psd_feat", True))
+        self.nl_features: list[str] = [str(x) for x in ckpt.get("nl_features", [])]
         self.conditions: list[str] = list(ckpt["conditions"])
         self.roi_names: list[str] = list(ckpt["roi_names"])
         self.train_subjects: list[str] = list(ckpt["train_subjects"])
@@ -159,6 +162,8 @@ class EEGStateAnalyzer:
         self.mat_sd = ns["mat_sd"].numpy().astype(np.float32)
         self.psd_mu = ns["psd_mu"].numpy().astype(np.float32)
         self.psd_sd = ns["psd_sd"].numpy().astype(np.float32)
+        self.node_mu = ns["node_mu"].numpy().astype(np.float32) if "node_mu" in ns else self.psd_mu
+        self.node_sd = ns["node_sd"].numpy().astype(np.float32) if "node_sd" in ns else self.psd_sd
 
         rs = ckpt["ref_stats"]
         self.ref_edge_mean = rs["edge_mean"].numpy().astype(np.float32)
@@ -167,6 +172,9 @@ class EEGStateAnalyzer:
         self.ref_psd_sd = rs["psd_sd"].numpy().astype(np.float32)
         self.ref_delta_edge_sd = rs["delta_edge_sd"].numpy().astype(np.float32)
         self.ref_delta_psd_sd = rs["delta_psd_sd"].numpy().astype(np.float32)
+        self.ref_nl_mean = rs["nl_mean"].numpy().astype(np.float32) if "nl_mean" in rs else None
+        self.ref_nl_sd = rs["nl_sd"].numpy().astype(np.float32) if "nl_sd" in rs else None
+        self.ref_delta_nl_sd = rs["delta_nl_sd"].numpy().astype(np.float32) if "delta_nl_sd" in rs else None
 
         self.normative: dict[str, Any] = {}
         if "normative" in ckpt:
@@ -211,14 +219,48 @@ class EEGStateAnalyzer:
             raise ValueError(f"Неверная форма log_psd: {arr.shape}. Ожидается ({self.n_bands}, {self.n_roi}).")
         return arr
 
-    def _predict_probs(self, mat: np.ndarray, psd: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _check_nl(self, nl: np.ndarray | None) -> np.ndarray | None:
+        if not self.nl_features:
+            return None
+        if nl is None:
+            raise ValueError(
+                f"Модель обучена с нелинейными признаками {self.nl_features}, но они не переданы."
+            )
+        arr = np.asarray(nl, dtype=np.float32)
+        expected = (len(self.nl_features), self.n_roi)
+        if arr.shape != expected:
+            raise ValueError(f"Неверная форма nl: {arr.shape}. Ожидается {expected}.")
+        return arr
+
+    def _build_node_tensor(self, psd: np.ndarray, nl: np.ndarray | None) -> np.ndarray | None:
+        if int(self.cfg.get("use_psd", 1)) == 0:
+            return None
+        parts: list[np.ndarray] = []
+        if self.use_psd_feat:
+            parts.append(psd)
+        if nl is not None:
+            parts.append(nl)
+        if not parts:
+            return None
+        return np.concatenate(parts, axis=0).astype(np.float32)
+
+    def _predict_probs(
+        self,
+        mat: np.ndarray,
+        psd: np.ndarray,
+        nl: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
         m_n = (mat - self.mat_mu[:, None, None]) / self.mat_sd[:, None, None]
         diag = np.arange(self.n_roi)
         m_n[:, diag, diag] = 0.0
-        p_n = (psd - self.psd_mu) / self.psd_sd
-
         m_t = torch.from_numpy(m_n[None, ...]).to(self.device)
-        p_t = torch.from_numpy(p_n[None, ...]).to(self.device)
+
+        node_arr = self._build_node_tensor(psd, nl)
+        if node_arr is not None:
+            p_n = (node_arr - self.node_mu) / self.node_sd
+            p_t = torch.from_numpy(p_n[None, ...]).to(self.device)
+        else:
+            p_t = None
 
         seed_probs = np.zeros((len(self.models), self.n_classes), dtype=np.float64)
         with torch.no_grad():
@@ -256,11 +298,13 @@ class EEGStateAnalyzer:
         label: str = "recording",
         ref_cond: str = "fon",
         top_k: int = 8,
+        nl: np.ndarray | None = None,
     ) -> dict[str, Any]:
-        """Анализ одной записи: вероятности, классические индексы с перцентилями, доли×ритмы и текстовое резюме."""
+        """Анализ одной записи: вероятности, графовые и нелинейные индексы с перцентилями, доли×ритмы и резюме."""
         edges, mat = self._to_edges_and_mat(dwpli)
         psd = self._check_psd(log_psd)
-        probs, probs_std = self._predict_probs(mat, psd)
+        nl_arr = self._check_nl(nl)
+        probs, probs_std = self._predict_probs(mat, psd, nl_arr)
 
         pred_idx = int(np.argmax(probs))
         ent = float(-np.sum(probs * np.log(np.clip(probs, 1e-12, 1.0))) / np.log(self.n_classes))
@@ -271,7 +315,10 @@ class EEGStateAnalyzer:
         z_edges_ref = (edges - self.ref_edge_mean[ref_idx]) / self.ref_edge_sd[ref_idx]
         z_psd_ref = (psd - self.ref_psd_mean[ref_idx]) / self.ref_psd_sd[ref_idx]
 
-        s_idx = compute_single_indices(edges, mat, psd, self.band_names, self.masks)
+        s_idx = compute_single_indices(
+            edges, mat, psd, self.band_names, self.masks,
+            nl=nl_arr, nl_names=self.nl_features if nl_arr is not None else None,
+        )
         norm_sc = self.normative.get("single_scalars", {}).get(ref_name, {}) if self.normative else {}
         norm_ls = self.normative.get("single_lobe_str", {}).get(ref_name) if self.normative else None
         norm_lp = self.normative.get("single_lobe_psd", {}).get(ref_name) if self.normative else None
@@ -343,6 +390,8 @@ class EEGStateAnalyzer:
             "ref_cond": ref_name,
             "state": self.state,
             "band_set": self.band_set,
+            "use_psd_feat": self.use_psd_feat,
+            "nl_features": list(self.nl_features),
             "predicted_state": self.conditions[pred_idx],
             "confidence": round(float(probs[pred_idx]), 4),
             "entropy_norm": round(ent, 4),
@@ -371,16 +420,24 @@ class EEGStateAnalyzer:
         name_b: str = "B",
         transition_key: str | None = None,
         top_k: int = 8,
+        nl_a: np.ndarray | None = None,
+        nl_b: np.ndarray | None = None,
     ) -> dict[str, Any]:
         """Сравнение двух состояний (B минус A) с нормативными перцентилями, долями мозга и резюме."""
         edges_a, mat_a = self._to_edges_and_mat(dwpli_a)
         edges_b, mat_b = self._to_edges_and_mat(dwpli_b)
         psd_a = self._check_psd(log_psd_a)
         psd_b = self._check_psd(log_psd_b)
+        nl_arr_a = self._check_nl(nl_a)
+        nl_arr_b = self._check_nl(nl_b)
 
-        res_a = self.analyze_recording(edges_a, psd_a, label=name_a, top_k=top_k)
-        res_b = self.analyze_recording(edges_b, psd_b, label=name_b, top_k=top_k)
-        t_idx = compute_transition_indices(edges_a, mat_a, psd_a, edges_b, mat_b, psd_b, self.band_names, self.masks)
+        res_a = self.analyze_recording(edges_a, psd_a, label=name_a, top_k=top_k, nl=nl_arr_a)
+        res_b = self.analyze_recording(edges_b, psd_b, label=name_b, top_k=top_k, nl=nl_arr_b)
+        t_idx = compute_transition_indices(
+            edges_a, mat_a, psd_a, edges_b, mat_b, psd_b, self.band_names, self.masks,
+            nl_a=nl_arr_a, nl_b=nl_arr_b,
+            nl_names=self.nl_features if (nl_arr_a is not None and nl_arr_b is not None) else None,
+        )
 
         tkey = self._get_trans_norm_key(transition_key)
         norm_sc = self.normative["trans_scalars"][tkey] if tkey else {}
@@ -490,6 +547,7 @@ class EEGStateAnalyzer:
             "transition_norm_ref": tkey,
             "state": self.state,
             "band_set": self.band_set,
+            "nl_features": list(self.nl_features),
             "recording_a": res_a,
             "recording_b": res_b,
             "delta_probs": delta_probs,
@@ -516,12 +574,12 @@ class EEGStateAnalyzer:
     ) -> dict[str, Any]:
         """Сравнение двух испытуемых: по вектору реакции (B-A, рекомендуется) или напрямую в одном состоянии."""
         if cond is not None:
-            dw_a, ps_a = self.load_from_npz(npz_path, subj_a, cond)
-            dw_b, ps_b = self.load_from_npz(npz_path, subj_b, cond)
+            dw_a, ps_a, nl_a = self.load_features_from_npz(npz_path, subj_a, cond)
+            dw_b, ps_b, nl_b = self.load_features_from_npz(npz_path, subj_b, cond)
             ea, _ = self._to_edges_and_mat(dw_a)
             eb, _ = self._to_edges_and_mat(dw_b)
-            ra = self.analyze_recording(ea, ps_a, label=f"{subj_a}:{cond}", ref_cond=cond, top_k=top_k)
-            rb = self.analyze_recording(eb, ps_b, label=f"{subj_b}:{cond}", ref_cond=cond, top_k=top_k)
+            ra = self.analyze_recording(ea, ps_a, label=f"{subj_a}:{cond}", ref_cond=cond, top_k=top_k, nl=nl_a)
+            rb = self.analyze_recording(eb, ps_b, label=f"{subj_b}:{cond}", ref_cond=cond, top_k=top_k, nl=nl_b)
 
             va, vb = ea.reshape(-1).astype(np.float64), eb.reshape(-1).astype(np.float64)
             cos_sim = float(np.dot(va, vb) / max(np.linalg.norm(va) * np.linalg.norm(vb), 1e-12))
@@ -557,18 +615,20 @@ class EEGStateAnalyzer:
         assert transition is not None
         c1, c2 = transition
         tkey = f"{c1}->{c2}"
-        dw_a1, ps_a1 = self.load_from_npz(npz_path, subj_a, c1)
-        dw_a2, ps_a2 = self.load_from_npz(npz_path, subj_a, c2)
-        dw_b1, ps_b1 = self.load_from_npz(npz_path, subj_b, c1)
-        dw_b2, ps_b2 = self.load_from_npz(npz_path, subj_b, c2)
+        dw_a1, ps_a1, nl_a1 = self.load_features_from_npz(npz_path, subj_a, c1)
+        dw_a2, ps_a2, nl_a2 = self.load_features_from_npz(npz_path, subj_a, c2)
+        dw_b1, ps_b1, nl_b1 = self.load_features_from_npz(npz_path, subj_b, c1)
+        dw_b2, ps_b2, nl_b2 = self.load_features_from_npz(npz_path, subj_b, c2)
 
         cmp_a = self.compare_recordings(
             dw_a1, ps_a1, dw_a2, ps_a2,
             name_a=f"{subj_a}:{c1}", name_b=f"{subj_a}:{c2}", transition_key=tkey, top_k=top_k,
+            nl_a=nl_a1, nl_b=nl_a2,
         )
         cmp_b = self.compare_recordings(
             dw_b1, ps_b1, dw_b2, ps_b2,
             name_a=f"{subj_b}:{c1}", name_b=f"{subj_b}:{c2}", transition_key=tkey, top_k=top_k,
+            nl_a=nl_b1, nl_b=nl_b2,
         )
 
         da_e = dw_a2 - dw_a1
@@ -665,6 +725,9 @@ class EEGStateAnalyzer:
         b_idx = [band_ids.index(b) for b in self.band_names]
         rec_dw = npz["rec_dwpli_mean"]
         rec_ps = npz["rec_psd_mean"]
+        use_nl = bool(self.nl_features) and ("rec_nl_mean" in npz) and ("nl_ids" in npz)
+        nl_idx = [list(map(str, npz["nl_ids"])).index(k) for k in self.nl_features] if use_nl else []
+        rec_nl = npz["rec_nl_mean"] if use_nl else None
 
         graph_vecs = np.zeros((n, self.n_bands, self.n_edges), dtype=np.float64)
         profiles: list[str] | None = None
@@ -674,15 +737,19 @@ class EEGStateAnalyzer:
             if cond not in conditions:
                 raise ValueError(f"Условие {cond!r} не найдено в {npz_path}. Доступны: {conditions}")
             ci = conditions.index(cond)
-            macro_keys = [k for k, _, _ in SINGLE_INDEX_META]
+            macro_keys = [k for k, _, _ in SINGLE_INDEX_META] + ([f"nl_{k}" for k in self.nl_features] if use_nl else [])
             macro_raw = np.zeros((n, len(macro_keys)), dtype=np.float64)
             for si in range(n):
                 dw = rec_dw[si, ci, st_code, b_idx, :].astype(np.float32)
                 ps = rec_ps[si, ci, st_code, b_idx, :].astype(np.float32)
+                nl = rec_nl[si, ci, st_code, nl_idx, :].astype(np.float32) if rec_nl is not None else None
                 edges, mat = self._to_edges_and_mat(dw)
                 psd = self._check_psd(ps)
                 graph_vecs[si] = edges
-                s_idx = compute_single_indices(edges, mat, psd, self.band_names, self.masks)
+                s_idx = compute_single_indices(
+                    edges, mat, psd, self.band_names, self.masks,
+                    nl=nl, nl_names=self.nl_features if use_nl else None,
+                )
                 sc = s_idx["scalars"]
                 per_subj_scalars.append(sc)
                 macro_raw[si] = [float(sc[k]) for k in macro_keys]
@@ -698,7 +765,7 @@ class EEGStateAnalyzer:
             tkey = f"{c1}->{c2}"
             norm_key = self._get_trans_norm_key(tkey)
             norm_sc = self.normative["trans_scalars"][norm_key] if norm_key else {}
-            macro_keys = [k for k, _, _ in TRANS_INDEX_META]
+            macro_keys = [k for k, _, _ in TRANS_INDEX_META] + ([f"delta_nl_{k}" for k in self.nl_features] if use_nl else [])
             macro_raw = np.zeros((n, len(macro_keys)), dtype=np.float64)
             profiles = []
             for si in range(n):
@@ -706,12 +773,17 @@ class EEGStateAnalyzer:
                 ps1 = rec_ps[si, ci1, st_code, b_idx, :].astype(np.float32)
                 dw2 = rec_dw[si, ci2, st_code, b_idx, :].astype(np.float32)
                 ps2 = rec_ps[si, ci2, st_code, b_idx, :].astype(np.float32)
+                nl1 = rec_nl[si, ci1, st_code, nl_idx, :].astype(np.float32) if rec_nl is not None else None
+                nl2 = rec_nl[si, ci2, st_code, nl_idx, :].astype(np.float32) if rec_nl is not None else None
                 ea, ma = self._to_edges_and_mat(dw1)
                 eb, mb = self._to_edges_and_mat(dw2)
                 pa = self._check_psd(ps1)
                 pb = self._check_psd(ps2)
                 graph_vecs[si] = eb - ea
-                t_idx = compute_transition_indices(ea, ma, pa, eb, mb, pb, self.band_names, self.masks)
+                t_idx = compute_transition_indices(
+                    ea, ma, pa, eb, mb, pb, self.band_names, self.masks,
+                    nl_a=nl1, nl_b=nl2, nl_names=self.nl_features if use_nl else None,
+                )
                 sc = t_idx["scalars"]
                 per_subj_scalars.append(sc)
                 macro_raw[si] = [float(sc[k]) for k in macro_keys]
@@ -854,11 +926,12 @@ class EEGStateAnalyzer:
 
         rows = []
         for subj in subjects:
-            dw1, ps1 = self.load_from_npz(npz_path, subj, c1)
-            dw2, ps2 = self.load_from_npz(npz_path, subj, c2)
+            dw1, ps1, nl1 = self.load_features_from_npz(npz_path, subj, c1)
+            dw2, ps2, nl2 = self.load_features_from_npz(npz_path, subj, c2)
             cmp_res = self.compare_recordings(
                 dw1, ps1, dw2, ps2,
                 name_a=f"{subj}:{c1}", name_b=f"{subj}:{c2}", transition_key=tkey, top_k=3,
+                nl_a=nl1, nl_b=nl2,
             )
             ti = cmp_res["transition_indices"]
 
@@ -929,7 +1002,12 @@ class EEGStateAnalyzer:
         res["narrative"] = generate_narrative(res)
         return res
 
-    def load_from_npz(self, npz_path: str | Path, subject: str, cond: str) -> tuple[np.ndarray, np.ndarray]:
+    def load_features_from_npz(
+        self,
+        npz_path: str | Path,
+        subject: str,
+        cond: str,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
         npz = np.load(npz_path, allow_pickle=False)
         subjects = [str(s) for s in npz["subjects"]]
         conditions = [str(c) for c in npz["conditions"]]
@@ -947,6 +1025,20 @@ class EEGStateAnalyzer:
 
         dw = npz["rec_dwpli_mean"][si, ci, st_code, b_idx, :].astype(np.float32)
         ps = npz["rec_psd_mean"][si, ci, st_code, b_idx, :].astype(np.float32)
+
+        nl: np.ndarray | None = None
+        if self.nl_features:
+            if "rec_nl_mean" not in npz or "nl_ids" not in npz:
+                raise ValueError(
+                    f"Модель требует нелинейные признаки {self.nl_features}, но их нет в {npz_path}."
+                )
+            avail_nl = [str(x) for x in npz["nl_ids"]]
+            nl_idx = [avail_nl.index(k) for k in self.nl_features]
+            nl = npz["rec_nl_mean"][si, ci, st_code, nl_idx, :].astype(np.float32)
+        return dw, ps, nl
+
+    def load_from_npz(self, npz_path: str | Path, subject: str, cond: str) -> tuple[np.ndarray, np.ndarray]:
+        dw, ps, _ = self.load_features_from_npz(npz_path, subject, cond)
         return dw, ps
 
 
@@ -990,6 +1082,17 @@ def generate_narrative(res: dict[str, Any]) -> str:
             parts.append("Наиболее заметные отклонения связности от референсной нормы: " + "; ".join(x[1] for x in notable[:3]) + ".")
         else:
             parts.append("По укрупнённым долям коры значимых отклонений от референсной нормы (|z| >= 1.5) не выявлено.")
+
+        nl_keys = res.get("nl_features") or []
+        if nl_keys:
+            nl_bits = []
+            for nk in nl_keys:
+                it = res["indices"].get(f"nl_{nk}")
+                if it is not None:
+                    pct_s = f", {_fmt_pct(it['percentile'])}" if it["percentile"] is not None else ""
+                    nl_bits.append(f"{NL_LABELS_RU.get(nk, nk)}={it['value']:.4f}{pct_s}")
+            if nl_bits:
+                parts.append("Совместно учтённые нелинейные метрики Россо: " + "; ".join(nl_bits) + ".")
         return " ".join(parts)
 
     if mode == "compare":
@@ -1050,6 +1153,17 @@ def generate_narrative(res: dict[str, Any]) -> str:
         if abs(da) >= 0.03:
             side = "вправо (усиление правополушарной связности)" if da > 0 else "влево (усиление левополушарной связности)"
             parts.append(f"Отмечен сдвиг полушарного баланса {side} ({da:+.3f}).")
+
+        nl_keys = res.get("nl_features") or []
+        if nl_keys:
+            nl_bits = []
+            for nk in nl_keys:
+                it = ti.get(f"delta_nl_{nk}")
+                if it is not None:
+                    pct_s = f", {_fmt_pct(it['percentile'])}" if it["percentile"] is not None else ""
+                    nl_bits.append(f"d({nk})={it['value']:+.4f}{pct_s}")
+            if nl_bits:
+                parts.append("Сдвиг нелинейной динамики (Россо): " + "; ".join(nl_bits) + ".")
         return " ".join(parts)
 
     if mode == "compare_subjects_reaction":
@@ -1164,8 +1278,13 @@ def format_report(res: dict[str, Any], subject_in_train: bool | None = None) -> 
         lines.append("\nСловесное резюме:")
         lines.append("  " + res["narrative"])
 
-        lines.append("\nКлассические ЭЭГ-индексы (vs групповая норма):")
-        for k, title, fmt in SINGLE_INDEX_META:
+        lines.append("\nКлассические и нелинейные ЭЭГ-индексы (vs групповая норма):")
+        single_rows = list(SINGLE_INDEX_META) + [
+            (f"nl_{nk}", NL_LABELS_RU.get(nk, nk), "{:.4f}")
+            for nk in (res.get("nl_features") or [])
+            if f"nl_{nk}" in res["indices"]
+        ]
+        for k, title, fmt in single_rows:
             it = res["indices"][k]
             val_s = fmt.format(it["value"])
             if it["percentile"] is not None:
@@ -1207,7 +1326,12 @@ def format_report(res: dict[str, Any], subject_in_train: bool | None = None) -> 
         lines.append("  " + res["narrative"])
 
         lines.append(f"\nИндексы перестройки (норма выборки: {res['transition_norm_ref']}):")
-        for k, title, fmt in TRANS_INDEX_META:
+        trans_rows = list(TRANS_INDEX_META) + [
+            (f"delta_nl_{nk}", f"Сдвиг: {NL_LABELS_RU.get(nk, nk)}", "{:+.4f}")
+            for nk in (res.get("nl_features") or [])
+            if f"delta_nl_{nk}" in res["transition_indices"]
+        ]
+        for k, title, fmt in trans_rows:
             it = res["transition_indices"][k]
             val_s = fmt.format(it["value"])
             if it["percentile"] is not None:
@@ -1451,19 +1575,22 @@ def main() -> None:
         if not args.subject:
             raise ValueError("Для --compare необходимо указать --subject <ID>.")
         ca, cb = args.compare
-        dw_a, ps_a = analyzer.load_from_npz(args.npz, args.subject, ca)
-        dw_b, ps_b = analyzer.load_from_npz(args.npz, args.subject, cb)
+        dw_a, ps_a, nl_a = analyzer.load_features_from_npz(args.npz, args.subject, ca)
+        dw_b, ps_b, nl_b = analyzer.load_features_from_npz(args.npz, args.subject, cb)
         res = analyzer.compare_recordings(
             dw_a, ps_a, dw_b, ps_b,
             name_a=f"{args.subject}:{ca}", name_b=f"{args.subject}:{cb}",
             transition_key=f"{ca}->{cb}", top_k=args.top_k,
+            nl_a=nl_a, nl_b=nl_b,
         )
         in_train = args.subject in analyzer.train_subjects
     elif args.cond:
         if not args.subject:
             raise ValueError("Для --cond необходимо указать --subject <ID>.")
-        dw, ps = analyzer.load_from_npz(args.npz, args.subject, args.cond)
-        res = analyzer.analyze_recording(dw, ps, label=f"{args.subject}:{args.cond}", ref_cond="fon", top_k=args.top_k)
+        dw, ps, nl = analyzer.load_features_from_npz(args.npz, args.subject, args.cond)
+        res = analyzer.analyze_recording(
+            dw, ps, label=f"{args.subject}:{args.cond}", ref_cond="fon", top_k=args.top_k, nl=nl,
+        )
         in_train = args.subject in analyzer.train_subjects
     else:
         raise ValueError("Укажите один из режимов: --cond, --compare, --compare-subjects, --compare-all или --cohort.")
